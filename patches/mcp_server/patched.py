@@ -678,6 +678,17 @@ async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
     """
     _deny = _guard("bili_reply")
     if _deny: return _deny
+    # ⭐⭐ 2026-12-01 审计：先确认「这条评论确实是他本人发的、就在这个视频下」。
+    #    以前这里只做 bvid 去重，作者一概不看 —— 而 AT 列表 16 条里 15 条是别人。
+    #    放在最前面是因为它顺带把 `rpid=0`（发新顶层评论）这条路彻底关掉了。
+    try:
+        _r, _root = int(rpid or 0), int(root or 0)
+    except Exception:
+        _r, _root = 0, 0
+    _why = await _verify_owner_comment(bvid, _r, _root)
+    if _why:
+        return json.dumps({"success": False, "sent": False, "blocked_by": "not_owner",
+                           "error": _why}, ensure_ascii=False)
     # ⭐ 语感闸门：撞八股 / 撞自己以前的 / 撞这条视频的热评 ⇒ 不发，把改法告诉模型
     _style = await _style_reason(text, bvid, get_cred())
     if _style:
@@ -699,8 +710,10 @@ async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
         print(f"[bili-duty] 评论去重检查出错（已放行）：{e}", file=sys.stderr)
 
     try:
-        if rpid == 0:
-            # 发表新评论
+        if _r == 0:
+            # ⚠️ 走不到这里了：上面的 _verify_owner_comment() 会先把 rpid=0 拒掉
+            #    （rpid=0 的含义是「发一条新的顶层评论」，本号不做这件事）。
+            #    这段保留只为不让 send_comment 的参数结构断掉，要放开得先改闸门。
             result = await comment.send_comment(
                 text=text,
                 oid=aid,
@@ -711,13 +724,13 @@ async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
             # 回复评论
             # root=0 表示回复一级评论，root=rpid
             # root!=0 表示回复楼中楼，root=根评论，parent=目标评论
-            actual_root = root if root != 0 else rpid
+            actual_root = _root if _root != 0 else _r
             result = await comment.send_comment(
                 text=text,
                 oid=aid,
                 type_=comment.CommentResourceType.VIDEO,
                 root=actual_root,
-                parent=rpid,
+                parent=_r,
                 credential=cred,
             )
 
@@ -1483,6 +1496,72 @@ def _prefs() -> dict:
     }
 
 
+def _owner_uid() -> int:
+    """本号主人（也就是唯一允许收私信、唯一允许被回复的人）。
+
+    ⭐ 2026-12-01 审计：`bili_send_message` 以前直接信模型传的 `receiver_uid`，
+       `bili_reply` 直接信模型传的 `rpid` —— 两边都没有「这个人是谁」的校验。
+       私信发错人=把别人的浏览口味发给了陌生人；回复错人=拿本号去公开评论陌生人。
+       收件人只能来自配置，不能来自模型。
+    """
+    try:
+        cfg = json.loads((DUTY_HOME / "config.json").read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    for key in ("dmUid", "dmOwnerUid"):
+        try:
+            v = int(cfg.get(key) or 0)
+        except Exception:
+            v = 0
+        if v > 0:
+            return v
+    return 0
+
+
+async def _verify_owner_comment(bvid: str, rpid: int, root: int) -> str:
+    """确认「要回复的那条评论」确实是**他本人**在**这个视频**下发的。返回拒绝理由（空串 = 通过）。
+
+    为什么去查 @ 通知而不是直接调评论接口：`x/msgfeed/at` 的每条 item 同时给了
+       user.mid / source_id / target_id / root_id / uri(BV)  ——  作者、评论 id、视频三样都在，
+    一次请求就能核完，不用翻评论分页。
+
+    ⚠️ 2026-12-01 实测：AT 列表 16 条里 15 条是**别人**（其中一个的昵称跟本号
+       只差一个字，名字像得像照镜子）。
+       不做作者校验的话，模型完全可能去回一个陌生人的评论。
+    ⚠️ 绝不查 `msgfeed/reply`（回复我的）—— 那里面也混着陌生人，且语义是「别人回了我」。
+    """
+    if not rpid:
+        return ("rpid=0 表示**发一条新评论**，不是回复。本号只在「他 @ 了我」时回复，"
+                "不发新的顶层评论 ⇒ 这次不发。")
+    owner = _owner_uid()
+    if not owner:
+        return "config.json 里没有 dmUid ⇒ 认不出主人是谁，保险起见不发评论。"
+    try:
+        r = await session.get_at(credential=get_cred())
+    except Exception as e:
+        return (f"查 @ 通知失败（{e}）⇒ 无法确认这条评论是谁发的，这次先不发；"
+                "这是网络问题，下一轮会自动重试。")
+    items = (r or {}).get("items") or []
+    want = {str(x) for x in (rpid, root) if x}
+    for it in items:
+        try:
+            mid = int((it.get("user") or {}).get("mid") or 0)
+        except Exception:
+            mid = 0
+        if mid != owner:
+            continue
+        xx = it.get("item") or {}
+        ids = {str(xx.get(k) or 0) for k in ("source_id", "target_id", "root_id")}
+        if not (ids & want):
+            continue
+        uri = str(xx.get("uri") or "")
+        if bvid and bvid not in uri:
+            continue
+        return ""
+    return (f"@ 通知里找不到「他本人在 {bvid} 下、rpid={rpid} 的那条评论」⇒ 这次不发。"
+            "只能回复他自己 @ 你的评论，且要逐字使用通知里的 source_id / target_id。")
+
+
 def _gate_one(meta: dict, p: dict) -> str:
     """返回拒绝理由（空串 = 通过）"""
     title, up = meta.get("title") or "", meta.get("up") or ""
@@ -1515,6 +1594,7 @@ async def _delivery_check(text: str) -> list:
     checked = 0
     title_bad = 0
     gate_bad = 0
+    unresolved = []        # 元数据查不到的（网络 / BV 打错）—— 可重试，但**绝不**
     p = _prefs()
     for block in _item_blocks(text):
         bvs = _BV_TOKEN.findall(block)
@@ -1529,9 +1609,12 @@ async def _delivery_check(text: str) -> list:
             await _throttle()
             try:
                 meta = await _fetch_meta(bvid)
-            except Exception:
-                problems.append(f"{bvid} 查不到（BV 可能打错了）")
-                title_bad += 1
+            except Exception as e:
+                # ⚠️ 2026-12-01 审计：查不到元数据**绝不能放行**。
+                #    以前它被算进 title_bad，再被下面那个「全都不匹配 ⇒ 判定体检自己出问题」
+                #    的兜底整批放掉 —— 而且那个兜底只在 checked>=4 时生效，
+                #    于是「3 条查不到就拦、4 条查不到全过」，正好把 4 条一批的私信全放过去。
+                unresolved.append(f"{bvid}（{type(e).__name__}）")
                 continue
             why = _gate_one(meta, p)
             if why:
@@ -1542,11 +1625,15 @@ async def _delivery_check(text: str) -> list:
             if ratio < 0.35:
                 problems.append(f"{bvid} 实际是《{meta['title'][:40]}》，跟你这段文字对不上（相似度 {ratio:.2f}）")
                 title_bad += 1
-    # 兜底 fail-open：整篇标题全对不上、且没有任何闸门命中 ⇒ 多半是体检自己出问题（接口抽风）
-    # ⚠️ 闸门命中**绝不** fail-open —— 那是确定性判断，不是网络依赖
-    if checked >= 4 and gate_bad == 0 and title_bad == checked:
-        print("[bili-duty] 链接体检：全部条目都不匹配 ⇒ 判定为体检自身异常，放行", file=sys.stderr)
-        return []
+    # ⚠️ 2026-12-01 审计：**删掉了原来那个 fail-open 兜底**。
+    #    旧代码：`if checked >= 4 and gate_bad == 0 and title_bad == checked: return []`
+    #    理由是「全都不匹配 ⇒ 多半是体检自己抽风」。问题有三个：
+    #      ① 不对称 —— 3 条查不到会拦，4 条查不到全放，而 AUTO_SEND_MSGS=4、每条 2~3 个视频；
+    #      ② 它把「网络失败」和「标题写错」混成一个 title_bad，两者后果完全不同；
+    #      ③ 一旦接口抽风，模型可以肆无忌惮地推没核过的链接，正是闸门要防的事。
+    #    现在的规矩：查不到就是查不到 —— 拦下来，告诉模型「稍后重试」。
+    if unresolved:
+        problems.insert(0, "；".join(unresolved) + " 查不到元数据 ⇒ 这几条**没核过**，这条私信先不发")
     return problems
 
 
@@ -1571,12 +1658,39 @@ async def bili_send_message(receiver_uid: int, text: str) -> str:
     if not text or not text.strip():
         return json.dumps({"success": False, "error": "text 不能为空"}, ensure_ascii=False)
 
+    # ⭐⭐ 2026-12-01 审计：收件人**只能来自配置**，不能信模型传的 receiver_uid。
+    #    以前这个参数是模型填的、代码照着发 —— 模型一旦把 uid 写成别人（或者被人诱导），
+    #    本号就会把主人的浏览口味私信发给陌生人。现在：对不上就不发。
+    owner = _owner_uid()
+    if not owner:
+        return json.dumps({
+            "success": False,
+            "error": "config.json 里没有 dmUid ⇒ 认不出该发给谁，这条私信没发。",
+            "hint": "先让主人在「刷B站」设置页里填好收件人 UID（dmUid）。",
+        }, ensure_ascii=False)
+    try:
+        _want = int(receiver_uid or 0)
+    except Exception:
+        _want = 0
+    if _want != owner:
+        return json.dumps({
+            "success": False,
+            "error": f"收件人 UID {receiver_uid} 不是本人（本人是 {owner}）⇒ 这条私信没发。",
+            "hint": f"这个工具只给本号主人发私信，receiver_uid 一律填 {owner}。"
+                    "填别的号码会被直接拒绝，不会发出去。",
+        }, ensure_ascii=False)
+
     # ⭐⭐ 2026-11-05：发出去之前过两道闸 —— 链接体检（BV 大小写）+ 投递闸门（你设的硬规则）
     try:
         bad = await _delivery_check(text.strip())
     except Exception as e:
-        bad = []
-        print(f"[bili-duty] 链接体检出错（已放行）：{e}", file=sys.stderr)
+        # ⚠️ 2026-12-01 审计：以前这里 `bad = []` 直接放行 —— 体检自己崩了等于闸门不存在。
+        #    现在改成拒发：没核过的链接一律不出门。
+        return json.dumps({
+            "success": False,
+            "error": f"链接体检本身出错了（{type(e).__name__}: {e}）⇒ 这条私信没发。",
+            "hint": "这是临时故障，等一会儿原样重试一次即可。",
+        }, ensure_ascii=False)
     if bad:
         return json.dumps({
             "success": False,
@@ -1628,7 +1742,7 @@ async def bili_send_message(receiver_uid: int, text: str) -> str:
     try:
         result = await session.send_msg(
             credential=cred,
-            receiver_id=receiver_uid,
+            receiver_id=owner,      # ⭐ 用校验过的配置值，不用模型传的 receiver_uid
             msg_type=session.EventType.TEXT,
             content=text.strip(),
         )

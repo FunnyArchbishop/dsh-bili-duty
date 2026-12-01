@@ -656,25 +656,47 @@ DUTY_PROFILE_PATCH = (pathlib.Path.home() / ".dsh" / "profiles" / "bili-duty"
 
 
 def ensure_duty_profile() -> None:
-    """自愈：确保值班 profile 里有 `workflow-worker-thread: disabled: true`。
+    """自愈：值班 profile 里必须有两样东西，缺哪样补哪样（幂等）。
 
-    ⚠️ 为什么需要：插件的 ensureDutyProfile() 启动时会铺 profile，
-       会把我们手工加的这条覆盖掉（2026-11-25 实测：文件退回 10-30 的 96 行版本）。
-       一旦缺了它，那一轮在插件树加载阶段就挂：
-           @deepseek-ai/dsh-workflow-worker-thread: pending (waiting for service: subagents)
-       症状是 out/ 里连续几天没有日报、一条私信都没有。
+    ① `workflow-worker-thread: disabled: true`
+       ⚠️ 为什么需要：插件的 ensureDutyProfile() 启动时会铺 profile，
+          会把我们手工加的这条覆盖掉（2026-11-25 实测：文件退回 10-30 的 96 行版本）。
+          一旦缺了它，那一轮在插件树加载阶段就挂：
+              @deepseek-ai/dsh-workflow-worker-thread: pending (waiting for service: subagents)
+          症状是 out/ 里连续几天没有日报、一条私信都没有。
+
+    ② `- id: settings / config.path` ⇒ 指向 <家>/duty-settings.yaml
+       ⚠️ 2026-12-01 审计发现：这条也一起丢了，而且从来没进过自愈清单。
+          后果比①隐蔽 —— 轮次照跑、私信照发，但值班轮去读**主会话的** settings，
+          于是 agent-default-model 退回主会话那条路由（没有视觉），
+          bili_cover / bili_frames 会以 model_no_image 静默跳过画面：
+          报告看起来一切正常，其实「看画面」那一环根本没发生。
+          （duty-settings.yaml 里钉的是 tsinghua-api / DeepSeek-V4-Flash-Vision-Exp）
     """
     try:
         if not DUTY_PROFILE_PATCH.exists():
             return
         t = DUTY_PROFILE_PATCH.read_text(encoding="utf-8")
-        if "workflow-worker-thread" in t:
-            return
-        t = t.rstrip("\n") + (
-            "\n# 自愈补回（2026-11-25）：少了这条值班轮会在插件树加载阶段挂掉\n"
-            "- id: workflow-worker-thread\n  disabled: true\n")
-        DUTY_PROFILE_PATCH.write_text(t, encoding="utf-8")
-        append_log("值班 profile 补回 workflow-worker-thread: disabled: true")
+        adds = []
+
+        if "workflow-worker-thread" not in t:
+            t = t.rstrip("\n") + (
+                "\n# 自愈补回（2026-11-25）：少了这条值班轮会在插件树加载阶段挂掉\n"
+                "- id: workflow-worker-thread\n  disabled: true\n")
+            adds.append("workflow-worker-thread")
+
+        if "config.path" not in t and "duty-settings.yaml" not in t:
+            settings = (DUTY / "duty-settings.yaml").as_posix()
+            t = t.rstrip("\n") + (
+                "\n# 自愈补回（2026-12-01）：少了这条，值班轮会去读主会话的 settings ⇒\n"
+                "# 模型退回没有视觉的那条路由，bili_cover/bili_frames 静默跳过画面\n"
+                "- id: settings\n  config:\n"
+                f"    path: '{settings}'\n")
+            adds.append("settings→duty-settings.yaml")
+
+        if adds:
+            DUTY_PROFILE_PATCH.write_text(t, encoding="utf-8")
+            append_log("值班 profile 补回：" + "、".join(adds))
     except Exception as e:
         append_log(f"ensure_duty_profile 出错（不影响起轮）：{e}")
 

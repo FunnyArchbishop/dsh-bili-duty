@@ -254,8 +254,54 @@ across messages (`[4]` after `[3]`), never restart.
 ### 5.6 Comment dedup + authorship
 
 `bili_reply` refuses when `bvid ∈ _replied_bvids()` (seen rows with status `评论` ∪
-`replied-comments.txt`). Charter additionally forbids `rpid=0` (that posts a *new* comment)
-and restricts @-replies to the account owner only.
+`replied-comments.txt`).
+
+**Authorship is enforced in code** (`_verify_owner_comment()`, 2026-12-01). Charter text alone
+was not enough: measured against the live feed, **15 of 16 `msgfeed/at` items came from a
+*different* user** — one whose handle differs from this account's by a single character.
+A model with no author check can and will answer a stranger in public.
+
+`bili_reply` now refuses unless an `x/msgfeed/at` item satisfies **all three**:
+
+1. `item.user.mid == config.json:dmUid` — the key is **`mid`**, not `uid` (`user.uid` is `None`);
+2. `{source_id, target_id, root_id} ∩ {rpid, root} ≠ ∅`;
+3. the requested `bvid` appears in `item.uri`.
+
+`rpid = 0` is refused outright: it means *post a new top-level comment*, which this account
+never does. The `send_comment` branch for it is now unreachable by design.
+
+⚠️ **Never verify against `msgfeed/reply`** ("回复我的"): that feed also contains strangers, and
+its semantics are "someone replied to me", not "the owner mentioned me".
+
+If `get_at` fails the comment is **not sent**; the error says it is retryable and the next round
+picks it up. Failing open here would mean posting blind.
+
+### 5.7 DM recipient
+
+`bili_send_message` keeps `receiver_uid` for signature compatibility but **does not trust it**.
+The recipient comes from `_owner_uid()` = `config.json:dmUid` (falling back to `dmOwnerUid`).
+A mismatched or missing UID refuses the send with **zero outbound calls**; the actual
+`session.send_msg()` uses the configured value, never the model's.
+
+Why: the DM body is a digest of what the owner likes to watch. One wrong digit would leak his
+taste to a stranger.
+
+### 5.8 Metadata is mandatory (no asymmetric fail-open)
+
+Until 2026-12-01 `_delivery_check()` ended with
+
+```python
+if checked >= 4 and gate_bad == 0 and title_bad == checked:
+    return []          # "all mismatched ⇒ probably my own fault, let it through"
+```
+
+That is **asymmetric**: 3 unresolvable links blocked, 4 unresolvable links passed. With
+`AUTO_SEND_MSGS=4` and 2–3 videos per message, the passing side is the common case. It also
+conflated *network failure* with *wrong title*, which have completely different consequences.
+
+Now: an unresolvable BVID is collected in `unresolved` and **always blocks**, with a hint that
+says "not verified — retry later". Likewise, if `_delivery_check()` itself raises, the DM is
+refused instead of silently sent with `bad = []`.
 
 ---
 
@@ -268,9 +314,23 @@ re-checks every layer **before each round**:
 |---|---|---|
 `mcp_server.py` is the patched build | `ensure_mcp_patched()` | all of §5 disappears; DM 400s / duplicates return; `sent-bvids.txt` stops growing |
 `profiles/bili-duty/cordis.patch.yml` has `workflow-worker-thread: disabled: true` | `ensure_duty_profile()` | round dies at boot: `1 entry did not activate / pending (waiting for service: subagents)` |
-same file has `- id: settings / config.path: …/duty-settings.yaml` | (same) | round uses the user-level model route; a route that is blocked for this network ⇒ `AUTH: 403 当前网络环境不支持` |
+same file has `- id: settings / config.path: …/duty-settings.yaml` | `ensure_duty_profile()` (2nd check, added 2026-12-01) | **silent**: rounds still run and DMs still arrive, but the round reads the *main session's* settings ⇒ `agent-default-model` falls back to a route without vision ⇒ `bili_cover` / `bili_frames` skip images with `model_no_image`. Also `AUTH: 403 当前网络环境不支持` if the fallback route is blocked |
 `headless-overlay.yml` `BILI_MCP_TOOLS` includes `bili_received_at_and_likes`, `bili_reply` | `ensure_overlay_tools()` | model literally cannot see @-mentions; it writes "tool unavailable" in the report |
 DM dedup bookkeeping | `sent-bvids.txt` | duplicates delivered (see §5.3) |
+
+All four layers run `spawn_round()` → `ensure_*()` before every round, but they only fix what
+they are told to fix. **To ask "what state is this machine actually in?", run the preflight:**
+
+```powershell
+& $py -X utf8 bili-profile/自检.py          # read-only report
+& $py -X utf8 bili-profile/自检.py --fix    # also re-copy the three mcp_server.py copies
+```
+
+It checks 10 things in one pass (patch-set fingerprints, all three live `mcp_server.py` copies,
+the installed `index.js`, both profile entries, the overlay whitelist, `config.json:dmUid`) and
+exits non-zero on any FAIL. It exists because the individual self-healing functions are
+*reactive and silent*: on 2026-12-01 an audit found three simultaneous drifts that no error
+message had ever mentioned.
 
 **Diagnostic shortcut**: `node <dsh>/lib/bin.js --profile bili-duty --patch <overlay> "reply OK only"`
 (exposed as `_dev/_手动跑最小轮.py`). Exit 0 + `OK` means the profile loads; any stderr means
@@ -290,7 +350,8 @@ the deployment is broken, independent of content logic.
 `bili-profile/更新画像.mjs` | ~263 | favourites → topic distribution vs `BASELINE.json` |
 `bili-profile/深页抽样.mjs` | ~230 | uniform page sampling → interest lifespan |
 `bili-profile/刷视频账单.mjs` | ~299 | token/cost from DSH session logs (peak/off-peak pricing) |
-`patches/mcp_server/patched.py` | ~2.4k | **the gates**; keep in sync with the two live copies |
+`bili-profile/自检.py` | ~200 | **deployment preflight** — fingerprints, all three live copies, `index.js`, profile, overlay, `dmUid`; `--fix` re-copies `mcp_server.py` |
+`patches/mcp_server/patched.py` | ~2.6k | **the gates**; keep in sync with the three live copies |
 `patches/index_js/patched.js` | ~3.1k | report-truncation fix + `mcpWhitelist()` |
 `patches/应用补丁.py` | — | sha256-driven apply/check/revert; also emits the launcher `.vbs` |
 `patches/生成补丁集.py` | — | regenerate `patched.*`, `.patch`, `SHA256.txt` from an upstream tarball |
@@ -342,11 +403,20 @@ Prefer `duty.md` for taste ("technical + interesting"), `keywords` for coverage.
 
 ### Add a new gate
 1. Add the helper + check in `patches/mcp_server/patched.py`.
-2. Copy to **both** live locations, or rely on `ensure_mcp_patched()`.
+2. Copy to **all three** live locations, or rely on `ensure_mcp_patched()`; then
+   `python bili-profile/自检.py` should report three matching copies.
 3. `python bili-profile/_dev/_刷新补丁指纹.py` (or `patches/生成补丁集.py`) to refresh
    `.patch` + `SHA256.txt`.
-4. Add assertions to `bili-profile/测去重.py` (it drives `patched.py` directly).
+4. Add assertions to `bili-profile/测出站闸.py` (outbound rules) or `测去重.py`/`测闸门.py`
+   (they drive `patched.py` directly).
 5. `mcp_server.py` is re-read each round ⇒ **no host restart needed**.
+
+### Check the deployment
+```powershell
+& $py -X utf8 bili-profile/自检.py          # 10 checks, exits non-zero on FAIL
+& $py -X utf8 bili-profile/自检.py --fix    # + re-copy the mcp_server.py copies
+```
+Run it after any `dsh plugin` operation, before blaming content logic for missing DMs.
 
 ### Change `index.js` behaviour
 Edit `patches/index_js/patched.js` (4-space indent), `node --check`, deploy to the package,
@@ -378,28 +448,40 @@ Same video commented several times | `bili_reply` had no dedup | §5.6; also che
 DM items without links / duplicated `[N]` | model trimmed URLs to fit 500 chars; batch split renumbered | gates §5.4/5.5 + keep `AUTO_SEND_PER` per message ≤ 4 |
 `/help` printed the old text | the tray process caches `私信控制台.py` at import | **restart the tray** (scheduled tasks do pick up new code, but they lose the lock race) |
 Round runs but writes nothing to `out/` | round died (see boot errors) — the console's `spawn_round` swallows it into `duty.log` | check `duty.log` tail, or run the minimal round (§6) |
-Report keeps only the first round of each day | upstream `writeRoundNotesToReport()` truncation | already patched (`lastIndexOf`); keep `对账补记.mjs` running as belt-and-braces |
+Report keeps only the first round of each day | upstream `writeRoundNotesToReport()` truncation, **or** the `index.js` patch was never installed | run `自检.py`: if the installed `index.js` equals `base-2.3.1.js`, deploy `patched.js` and **restart the host**; keep `对账补记.mjs` running as belt-and-braces |
+Round produces reports and DMs, but nobody ever answers the owner's @-mentions | `bili_reply` refused because no `msgfeed/at` item has `user.mid == dmUid` — often the owner *replied to* our comment (lands in `msgfeed/reply`, which is deliberately not trusted), or the model passed a `source_id` it invented | check the tool's returned `error`; the model must copy `source_id`/`target_id` verbatim from `bili_receive_at_and_likes` |
+A valid DM is refused with "查不到元数据 ⇒ 没核过" | `_delivery_check()` could not resolve a BVID (network, or the BV is mistyped) | this is the intended fail-closed behaviour since §5.8 — the round should retry; if it repeats, check the BV against the real title |
+The tracked `.patch` no longer reproduces the shipped file | `patched.py` was edited without refreshing fingerprints | `python bili-profile/_dev/_刷新补丁指纹.py`, then `自检.py` must show green |
 
 ---
 
 ## 11. Testing
 
-Offline, no network, no real DMs. Total ≈ 200 assertions.
+Offline, no network, no real DMs. Total ≈ 247 assertions.
 
 ```powershell
 $py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
 node bili-profile/测评分.mjs
 node bili-profile/测降权.mjs
-node bili-profile/测报告不被砍.mjs
+node bili-profile/测报告不被砍.mjs          # ⚠️ reads the INSTALLED index.js, not the repo copy
 & $py -X utf8 bili-profile/测控制台.py     # includes scheduled-delivery + help layout
 & $py -X utf8 bili-profile/测去重.py       # drives patches/mcp_server/patched.py directly
 & $py -X utf8 bili-profile/测追问.py
 & $py -X utf8 bili-profile/测闸门.py
+& $py -X utf8 bili-profile/测出站闸.py     # recipient / comment authorship / metadata gates
 & $py -X utf8 bili-profile/测托盘.py
 ```
 
 Notes:
+- `测报告不被砍.mjs` resolves the target through `BILI_PLUGIN_INDEX` or the **installed**
+  `~/.dsh/profiles/web/node_modules/dsh-bili-scroll/index.js`. It therefore fails 2 of its
+  9 checks whenever the `index.js` patch is not deployed — that is a real deployment signal,
+  not a flaky test. (Overriding it to point at `patches/index_js/patched.js` tests the patch
+  itself and will pass; do that only when you are editing the patch.)
 - `测去重.py` sets `BILI_DUTY_HOME` to a temp dir **before** importing `patched.py`.
+- `测出站闸.py` stubs `session.get_at` / `session.send_msg` / `comment.send_comment` /
+  `_fetch_meta` and asserts on **call counts**, so "zero outbound" is actually measured.
+  Its `reset()` also deletes `sent-bvids.txt` so cases stay independent.
 - `测托盘.py` builds real `tk.Button`s and calls the unbound `App.sync_buttons()`;
   it never instantiates `App` (that would start the poller and spawn rounds).
 - `测控制台.py` forces `SIMULATE` so `/give` never spawns a real round.
