@@ -96,8 +96,11 @@ Everything stateful lives here. `DUTY` is resolved as
 `sent-bvids.txt` | `mcp_server` on successful DM | `mcp_server` | **only reliable "already delivered" source** |
 `delivered.jsonl` | `mcp_server` on successful DM | `评分.mjs` | **delivery ledger, BV is the primary key** — where `3=10` resolves to a real video (§3.5) |
 `replied-comments.txt` | `mcp_server` on successful comment | `mcp_server` | per-video comment dedup |
+`meta-cache.json` | `mcp_server` (`_meta_cache_put`) | `mcp_server` | BV → metadata, 6 h TTL, ≤ 400 entries; saves repeat `view` calls (§5.9) |
 `run-lock.json` | upstream plugin | console | `{pid,ts}`; **judge by pid, not mtime** |
-`console.lock` | console | both | `O_EXCL` mutex, 300 s TTL |
+`console.lock` | console | both | polling mutex, 300 s TTL — **only** covers fetch + decide (§4.1) |
+`work.lock` | console | both | slow-work mutex, 1800 s TTL — reconcile/prefs/scoring/chat (§4.1) |
+`round-spawn.lock` | console | both | spawn mutex, 120 s TTL — closes the gap before `run-lock.json` appears (§4.2) |
 `tray.pid` | tray | tray | single-instance marker |
 
 ---
@@ -183,21 +186,38 @@ ledger is empty** — so a machine that has not been upgraded yet keeps its hist
 ### 4.1 One DM scan (console)
 
 ```
-1. acquire_lock()                      # O_EXCL, TTL 300s; skip if another run holds it
+── 快段（holding console.lock, TTL 300s）─────────────────────────────
+1. acquire_lock()                      # O_EXCL; skip if another run holds it
 2. fetch_msgs(20)                      # success ⇒ heartbeat (lastScan, scans+1)
-3. if no incoming messages at all ⇒ return
-4. run 对账补记.mjs                     # pure file read, idempotent
-5. run 偏好.mjs                         # renders PREFS block into duty.md
-6. if fresh messages: run 评分.mjs with BILI_SKIP_MSG_KEYS, send receipt
-7. if a pending ask exists and not asked ⇒ send it, mark asked
-8. dispatch each fresh message, in this exact priority order:
+3. maybe_auto_send()                   # see §4.2 — fires before the early return
+4. if no incoming messages at all ⇒ return
+5. fresh = messages newer than lastTs and not in handled[]
+6. if not fresh ⇒ return
+
+── 慢活（holding work.lock, TTL 1800s）───────────────────────────────
+7. acquire_work_lock(); if busy ⇒ return (messages stay unclaimed, next tick retries)
+8. re-read handled[] and re-filter fresh     # another process may have claimed them
+9. CLAIM: write lastTs + handled[] **before** doing any work
+10. release_lock()                           # polling lock ends here — inbox keeps scanning
+11. run 对账补记.mjs                          # pure file read, idempotent
+12. run 偏好.mjs                              # renders PREFS block into duty.md
+13. run 评分.mjs with BILI_SKIP_MSG_KEYS, send receipt
+14. if a pending ask exists and not asked ⇒ send it, mark asked
+15. dispatch each fresh message, in this exact priority order:
      ① keyword command  (/kw, "加词：X" style)
      ② answer to the pending ask (bare digits only count once it was sent)
      ③ /command
      ④ rating / text-only review  ⇒ record silently, do NOT reply
      ⑤ anything else ⇒ one-shot chat round (yields if a duty round is running)
-9. persist lastTs / handled / heartbeat
+16. release_work_lock()   (main() also releases it in a finally, as a safety net)
 ```
+
+**Why two locks** (2026-12-01 audit, P1): the old single 300 s lock wrapped reconcile (180 s),
+prefs (120 s), scoring (180 s) and chat (300 s) — worst case far beyond its own TTL, so the
+next tick could grab the lock and re-process the same messages (duplicate replies), and the
+inbox could not be scanned at all while a chat round ran. The lock now only covers
+fetch + decide; the slow half has its own longer lock, and the claim happens **before** any
+slow work so a crash mid-way cannot cause double handling.
 
 **Ordering is semantic, not cosmetic.** A rating must never be swallowed as a chat line,
 and a keyword command must never be swallowed as a text review.
@@ -211,15 +231,37 @@ in `config.json` (`noon:false, night:false`) because:
   **both** window markers for the whole day ⇒ nothing runs during the day.
 - 18:00 delivery is 4–5 h before the owner actually watches (empirically 12–13 h and 22–23 h).
 
-Instead `maybe_auto_send()` runs inside the DM scan loop (before step 3 above):
+Instead `maybe_auto_send()` runs inside the DM scan loop (before step 4 above):
 
 ```
 AUTO_SEND_TIMES = ["11:30","21:30"]   AUTO_SEND_PER = 10   AUTO_SEND_MSGS = 4
-AUTO_SEND_GRACE_MIN = 90
+AUTO_SEND_GRACE_MIN = 90              AUTO_SEND_MAX_TRIES = 3   AUTO_SEND_RETRY_MIN = 10
 ```
 
-- Fires when `now ∈ [slot, slot+90min)` and today's `autoSent[slot]` is unset.
-- Spawns a round via `spawn_round(build_give_prompt(10))` — **does not wait**.
+**A slot counts as delivered only when a delivery receipt exists** (2026-12-01 audit, P1-①).
+Previously the slot was marked sent the instant `spawn_round()` returned a pid — which proves
+the *process started*, not that anything arrived. A round that died to `AUTH: 403`, a broken
+plugin tree or a network drop left the owner with no DM at all, **silently**, and the next
+tick at 21:30 still believed the noon batch had gone out.
+
+```
+receipts = delivered.jsonl rows whose `at` falls in [slot, slot + 90 min) today
+```
+
+- `len(receipts) >= AUTO_SEND_PER` ⇒ mark `autoSent[date].push(slot)`, done.
+- `0 < len(receipts) < AUTO_SEND_PER` ⇒ **top up** with another round. Dedup gates (§5.3) make
+  re-sending safe; `build_give_prompt(n, already=k)` tells the round "k already delivered, send
+  the remaining n-k" and numbering restarts from `[1]`.
+- `len(receipts) == 0` ⇒ retry, at most `AUTO_SEND_MAX_TRIES` attempts, spaced by
+  `AUTO_SEND_RETRY_MIN`. After that: log the give-up **once** and stop; the slot is *not*
+  marked delivered, so `/status` still shows the truth.
+- Retry accounting lives in `console-state.json:autoTries[date][slot] = {n, lastAt, pid, gaveUp}`
+  and is timed with `now_bj().timestamp()` — **not** `time.time()` (two clocks in one function
+  cannot be tested and drift apart).
+
+`spawn_round()` also takes `round-spawn.lock` (120 s) so a manual `/give` and the scheduler
+cannot both start a round during the window before the plugin writes `run-lock.json`.
+
 - `build_give_prompt()` inlines the whole charter (the round has no filesystem) and
   emits the 4-message split plan: `[1]-[3] [4]-[6] [7]-[8] [9]-[10]`.
 
@@ -329,6 +371,22 @@ Now: an unresolvable BVID is collected in `unresolved` and **always blocks**, wi
 says "not verified — retry later". Likewise, if `_delivery_check()` itself raises, the DM is
 refused instead of silently sent with `bad = []`.
 
+### 5.9 Spend guards (cost, not safety)
+
+Two cheap wins added 2026-12-01 (audit P1-②), because the expensive calls were being repeated:
+
+- **`_fetch_meta()` is cached by BV.** In-process dict plus `meta-cache.json` (6 h TTL, ≤ 400
+  entries, oldest evicted first). One BV used to be re-fetched by the link check, the delivery
+  gate and the model's own inspection. `fresh=True` forces a re-read. Cache write failures are
+  swallowed — a cache must never break a send.
+- **`_spend_guard(bvid, tool)`** blocks `bili_subtitle` / `bili_danmaku` / `bili_cover` /
+  `bili_frames` for BVs already in `_delivered_bvids() ∪ _replied_bvids()`. It returns a
+  `{"skipped": true, "reason": …}` payload, **not** an error: the model should move on, and the
+  round costs one JSON string instead of a transcript or a vision call.
+  List-returning tools wrap it in `_text_only()` so the return shape is unchanged.
+
+Neither guard changes what may be *sent*; they only stop re-buying the same information.
+
 ---
 
 ## 6. Self-healing layers
@@ -369,14 +427,15 @@ the deployment is broken, independent of content logic.
 | Path | Lines | Responsibility |
 |---|---|---|
 `bili-profile/评分.mjs` | ~830 | DM parsing, keyword extraction, demotion, buffer learning, follow-ups, report block |
-`bili-profile/私信控制台.py` | ~1.6k | DM scan loop, command dispatch, chat rounds, scheduled delivery, self-healing |
+`bili-profile/私信控制台.py` | ~1.9k | DM scan loop (two locks), command dispatch, chat rounds, receipt-based scheduled delivery, self-healing |
 `bili-profile/托盘控制台.py` | ~1k | tkinter UI + tray icon, 15 s poller, host start/stop, button state machine |
 `bili-profile/对账补记.mjs` | ~190 | reconcile `seen.md` → `out/<date>.md`, title verification |
 `bili-profile/偏好.mjs` | ~92 | render PREFS block into `duty.md` |
 `bili-profile/更新画像.mjs` | ~263 | favourites → topic distribution vs `BASELINE.json` |
 `bili-profile/深页抽样.mjs` | ~230 | uniform page sampling → interest lifespan |
 `bili-profile/刷视频账单.mjs` | ~299 | token/cost from DSH session logs (peak/off-peak pricing) |
-`bili-profile/自检.py` | ~200 | **deployment preflight** — fingerprints, all three live copies, `index.js`, profile, overlay, `dmUid`; `--fix` re-copies `mcp_server.py` |
+`bili-profile/选片对比.mjs` | ~140 | **the ruler for ranking changes**: ratings / unique videos / cost per video (§9) |
+`bili-profile/自检.py` | ~230 | **deployment preflight** — 11 checks; `--fix` re-copies `mcp_server.py` |
 `patches/mcp_server/patched.py` | ~2.6k | **the gates**; keep in sync with the three live copies |
 `patches/index_js/patched.js` | ~3.1k | report-truncation fix + `mcpWhitelist()` |
 `patches/应用补丁.py` | — | sha256-driven apply/check/revert; also emits the launcher `.vbs` |
@@ -437,6 +496,20 @@ Prefer `duty.md` for taste ("technical + interesting"), `keywords` for coverage.
    (they drive `patched.py` directly).
 5. `mcp_server.py` is re-read each round ⇒ **no host restart needed**.
 
+### Compare selection changes
+Before touching ranking or keywords, record a baseline; otherwise "it feels better" is all you have.
+
+```powershell
+node bili-profile/选片对比.mjs --days 7        # human readable
+node bili-profile/选片对比.mjs --days 7 --json # machine readable
+```
+
+It reports the three numbers the 2026-12-01 audit asked for: **ratings** (count / mean / 11 / −1),
+**unique videos delivered** (from `delivered.jsonl`), and **cost per delivered video**.
+⚠️ Cost comes from `刷视频账单.mjs --json --all`, which has **no per-day window** — so cost and
+its denominator are both all-time, while the ratings/delivery block is windowed. The script says
+so in its output; do not mix the two.
+
 ### Check the deployment
 ```powershell
 & $py -X utf8 bili-profile/自检.py          # 11 checks, exits non-zero on FAIL
@@ -478,12 +551,15 @@ Report keeps only the first round of each day | upstream `writeRoundNotesToRepor
 Round produces reports and DMs, but nobody ever answers the owner's @-mentions | `bili_reply` refused because no `msgfeed/at` item has `user.mid == dmUid` — often the owner *replied to* our comment (lands in `msgfeed/reply`, which is deliberately not trusted), or the model passed a `source_id` it invented | check the tool's returned `error`; the model must copy `source_id`/`target_id` verbatim from `bili_receive_at_and_likes` |
 A valid DM is refused with "查不到元数据 ⇒ 没核过" | `_delivery_check()` could not resolve a BVID (network, or the BV is mistyped) | this is the intended fail-closed behaviour since §5.8 — the round should retry; if it repeats, check the BV against the real title |
 The tracked `.patch` no longer reproduces the shipped file | `patched.py` was edited without refreshing fingerprints | `python bili-profile/_dev/_刷新补丁指纹.py`, then `自检.py` must show green |
+A scheduled slot produced no DM, and the console log shows "已起一轮" but nothing else | before 2026-12-01 the slot was marked delivered at spawn time, so this was silent and permanent for the day | check `console.log` for "没有投递回执 / 只送出 k/10"; with receipts in place the next tick retries up to `AUTO_SEND_MAX_TRIES`. If it keeps failing, the round itself is broken — run the minimal round (§6) |
+A slot was retried 3 times and gave up | every spawned round died before delivering anything (403 / plugin tree / network) | `duty.log` tail; the give-up is logged once and the slot stays **un**confirmed, so `/status` still reports the truth |
+`选片对比.mjs` prints "账单拿不到" | `刷视频账单.mjs` timed out or its JSON failed | re-run; it now prints the concrete reason instead of silently skipping |
 
 ---
 
 ## 11. Testing
 
-Offline, no network, no real DMs. Total ≈ 275 assertions.
+Offline, no network, no real DMs. Total ≈ 325 assertions.
 
 ```powershell
 $py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
@@ -492,10 +568,11 @@ node bili-profile/测降权.mjs
 node bili-profile/测归属.mjs                # `3=10` → 哪个 BV（delivered.jsonl 归属）
 node bili-profile/测报告不被砍.mjs          # ⚠️ reads the INSTALLED index.js, not the repo copy
 & $py -X utf8 bili-profile/测控制台.py     # includes scheduled-delivery + help layout
+& $py -X utf8 bili-profile/测投递.py       # 起过轮 ≠ 送到手（回执 / 补发 / 放弃）
 & $py -X utf8 bili-profile/测去重.py       # drives patches/mcp_server/patched.py directly
 & $py -X utf8 bili-profile/测追问.py
 & $py -X utf8 bili-profile/测闸门.py
-& $py -X utf8 bili-profile/测出站闸.py     # recipient / comment authorship / metadata / ledger
+& $py -X utf8 bili-profile/测出站闸.py     # recipient / authorship / metadata / ledger / cache
 & $py -X utf8 bili-profile/测托盘.py
 ```
 
@@ -509,6 +586,11 @@ Notes:
   `评分.mjs` (a static `import` would be hoisted and read the wrong home), then feeds it
   hand-written `delivered.jsonl` fixtures. Its key regression: a reply timestamped *before*
   every delivery must yield `null`, not the newest batch.
+- `测投递.py` stubs `spawn_round` / `duty_busy` / `now_bj` and drives `maybe_auto_send` with a
+  **fake clock** (that is why the retry gap is timed with `now_bj().timestamp()` — `time.time()`
+  cannot be faked and made the cooldown untestable). It writes real `delivered.jsonl` fixtures
+  into a temp home and asserts on spawn counts, so "no receipt ⇒ retry" and "partial ⇒ top up"
+  are measured, not assumed.
 - `测去重.py` sets `BILI_DUTY_HOME` to a temp dir **before** importing `patched.py`.
 - `测出站闸.py` stubs `session.get_at` / `session.send_msg` / `comment.send_comment` /
   `_fetch_meta` and asserts on **call counts**, so "zero outbound" is actually measured.

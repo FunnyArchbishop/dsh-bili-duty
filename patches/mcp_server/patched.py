@@ -544,6 +544,8 @@ async def bili_subtitle(bvid: str) -> str:
     Returns:
         视频的完整字幕文本
     """
+    _skip = _spend_guard(bvid, "bili_subtitle")
+    if _skip: return _skip
     await _throttle()
     cred = get_cred()
     v = video.Video(bvid=bvid, credential=cred)
@@ -607,6 +609,8 @@ async def bili_danmaku(bvid: str, num: int = 100) -> str:
     Returns:
         弹幕列表，包含弹幕文本和出现时间
     """
+    _skip = _spend_guard(bvid, "bili_danmaku")
+    if _skip: return _skip
     cred = get_cred()
     v = video.Video(bvid=bvid, credential=cred)
 
@@ -1230,7 +1234,7 @@ def _ledger_items(text: str) -> list:
     正文形如：
         [1] 标题一
         https://www.bilibili.com/video/BV1xxxxxxxxx · 理由
-    中间那段（`[\s\S]{0,400}?`）取到第一个 BV 之前，再砍掉 URL 和「· 理由」就是标题。
+    中间那段（最多 400 字符、取到第一个 BV 之前）再砍掉 URL 和「· 理由」就是标题。
     """
     out = []
     for m in _LEDGER_ITEM.finditer(str(text or "")):
@@ -1520,26 +1524,112 @@ def _item_blocks(text: str) -> list:
     return [text[s:e] for s, e in zip(starts, starts[1:] + [len(text)])]
 
 
-async def _fetch_meta(bvid: str) -> dict:
+# ⭐⭐ 2026-12-01 审计 P1-②：元数据按 BV 缓存。
+#    同一条 BV 在一轮里会被查好几次（链接体检 + 投递闸门 + 模型自己看一眼），
+#    以前每次都真打一次 view 接口。现在：
+#      ① 进程内缓存（一轮之内必中）；
+#      ② 落盘缓存（跨轮复用，6 小时过期）—— 时长/UP 名不会变，播放量 6 小时内的
+#         误差对闸门没有影响（minPlay 默认还是 0 = 关）。
+_META_MEM: dict = {}
+META_CACHE_TTL_S = 6 * 3600
+META_CACHE_MAX = 400
+
+
+def _meta_cache_file():
+    return DUTY_HOME / "meta-cache.json"
+
+
+def _meta_cache_load() -> dict:
+    try:
+        d = json.loads(_meta_cache_file().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _meta_cache_get(bvid: str):
+    hit = _META_MEM.get(bvid)
+    if hit:
+        return hit
+    d = _meta_cache_load()
+    ent = d.get(bvid)
+    if not isinstance(ent, dict):
+        return None
+    import time as _t
+    if _t.time() - float(ent.get("at") or 0) > META_CACHE_TTL_S:
+        return None
+    meta = ent.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    _META_MEM[bvid] = meta
+    return meta
+
+
+def _meta_cache_put(bvid: str, meta: dict) -> None:
+    _META_MEM[bvid] = meta
+    try:
+        import time as _t
+        d = _meta_cache_load()
+        if bvid in d:                     # 已有就不重写，省一次全文件落盘
+            return
+        d[bvid] = {"at": round(_t.time(), 3), "meta": meta}
+        if len(d) > META_CACHE_MAX:       # 超了按写入时间砍掉最旧的
+            keep = sorted(d.items(), key=lambda kv: float((kv[1] or {}).get("at") or 0))[-META_CACHE_MAX:]
+            d = dict(keep)
+        _meta_cache_file().write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass                              # 缓存写不进去不影响主流程
+
+
+async def _fetch_meta(bvid: str, fresh: bool = False) -> dict:
     """拿一条 BV 的真实元信息（BV 不存在 / 稿件不可见会抛）。
     ⚠️ 这个接口**一次就把标题、时长、播放量、UP 名全返回了** —— 所以后面的
-    投递闸门是零额外请求成本（体检本来就要查它）。"""
+    投递闸门是零额外请求成本（体检本来就要查它）。
+    ⭐ 带缓存；`fresh=True` 可强制重查（BV 刚改过标题这类场景）。"""
+    if not fresh:
+        cached = _meta_cache_get(bvid)
+        if cached:
+            return cached
     cred = load_credential()
     v = video.Video(bvid=bvid, credential=cred)
     info = await v.get_info()
     stat = info.get("stat") or {}
     owner = info.get("owner") or {}
-    return {
+    meta = {
         "title": str(info.get("title") or ""),
         "duration": float(info.get("duration") or 0),
         "view": int(stat.get("view") or 0),
         "up": str(owner.get("name") or ""),
         "pages": int(info.get("videos") or 1),
     }
+    _meta_cache_put(bvid, meta)
+    return meta
 
 
 async def _fetch_title(bvid: str) -> str:
     return (await _fetch_meta(bvid))["title"]
+
+
+def _spend_guard(bvid: str, tool: str) -> str:
+    """花字幕 / 弹幕 / 画面 / 封面之前先挡一下：已经推过或评论过的视频不再重复分析。
+
+    2026-12-01 审计 P1-②：这几样是**一轮里最贵的调用** —— 字幕一次几十 KB 文本、
+    画面要过一次视觉模型，而判重表里早就记过哪些视频看过了。
+    以前模型每轮都从头看一遍，钱就花在重看老视频上。
+
+    返回空串 = 放行；否则是给模型的说明（**不报错**，只是省一次开销）。
+    """
+    try:
+        seen = _delivered_bvids() | _replied_bvids()
+    except Exception:
+        return ""
+    if bvid not in seen:
+        return ""
+    return json.dumps({
+        "skipped": True,
+        "reason": f"{bvid} 之前已经推过/评论过了，{tool} 这次不重复调用（省一次开销）",
+        "hint": "换没推过的视频看；确实需要重看的话，在报告里说明原因即可。",
+    }, ensure_ascii=False)
 
 
 # ── 投递闸门（2026-11-05）：把「你说过的规矩」从提示词级升级成**代码级** ──────
@@ -2329,6 +2419,8 @@ async def bili_cover(bvid: str) -> list:
         封面图 + 一句说明（标题、时长、图多大）。
         图能不能真被看见取决于当前模型是否支持图片输入；不支持时会被降级成文字。
     """
+    _skip = _spend_guard(bvid, "bili_cover")
+    if _skip: return _text_only({"skipped": True, "reason": json.loads(_skip)["reason"]})
     import aiohttp
 
     cred = load_credential()          # 封面是公开的，没登录也取得到
@@ -2479,6 +2571,8 @@ async def bili_frames(bvid: str, num: int = 3, at: list | None = None) -> list:
         失败会写进 failed。**多P 视频的故事板通常只覆盖第 1P**，返回里会用
         covered_sec / pages 标明实际覆盖范围。图能否被看见取决于模型是否支持图片输入。
     """
+    _skip = _spend_guard(bvid, "bili_frames")
+    if _skip: return _text_only({"skipped": True, "reason": json.loads(_skip)["reason"]})
     cred = load_credential()          # 故事板不登录也能取
     try:
         v = video.Video(bvid=bvid, credential=cred)

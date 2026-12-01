@@ -1,3 +1,3 @@
 # vendor/bilibili-mcp/mcp_server.py 的上游基线 / 我们打完后 的指纹
 base    324695044cbe02dda37635aff727117caf6bebbca2ee7635d830aa30b7af0bda
-patched 24a821d271df8fc0738a0d600358159f354c0daf27b77caebe62c72a22c80cff
+patched ce69aef34c39b217a8eebf36b23864e291fbb031273cf175d8b1752bc5e456b4

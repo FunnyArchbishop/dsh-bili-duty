@@ -353,5 +353,38 @@ eq("台账共 2 行", len(seq_all), 2)
 eq("第二封的 seq 比第一封大", max(seq_all) > min(seq_all), True)
 eq("同一天 seq 从 1 开始", min(seq_all), 1)
 
+print("\n=== 9. 元数据按 BV 缓存（省钱）===")
+(tmp / "meta-cache.json").unlink(missing_ok=True)
+m._META_MEM.clear()
+eq("没缓存时读不到", m._meta_cache_get("BV1cached001"), None)
+m._meta_cache_put("BV1cached001", meta("缓存标题"))
+eq("写进去就能读到", m._meta_cache_get("BV1cached001")["title"], "缓存标题")
+eq("进程内也有一份", m._META_MEM.get("BV1cached001", {}).get("title"), "缓存标题")
+
+m._META_MEM.clear()
+eq("清掉内存后走磁盘", m._meta_cache_get("BV1cached001")["title"], "缓存标题")
+
+# 过期的条目不该再被用
+cache = json.loads((tmp / "meta-cache.json").read_text(encoding="utf-8"))
+cache["BV1cached001"]["at"] = 1.0            # 很久以前
+(tmp / "meta-cache.json").write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+m._META_MEM.clear()
+eq("超过 6 小时就不用缓存", m._meta_cache_get("BV1cached001"), None)
+
+(tmp / "meta-cache.json").unlink(missing_ok=True)
+m._META_MEM.clear()
+
+print("\n=== 10. 贵调用前先挡「已经推过的」 ===")
+reset()
+BV_SEEN = "BV1seenold01"
+(tmp / "sent-bvids.txt").write_text(BV_SEEN + "\n", encoding="utf-8")
+eq("新视频 ⇒ 放行", m._spend_guard("BV1brandnew1", "bili_subtitle"), "")
+guard = m._spend_guard(BV_SEEN, "bili_subtitle")
+truthy("推过的 ⇒ 挡下来", guard)
+g = json.loads(guard)
+eq("说的是跳过而不是报错", g.get("skipped"), True)
+truthy("点出了是哪个工具", "bili_subtitle" in g.get("reason", ""))
+eq("画面/封面也一样挡", json.loads(m._spend_guard(BV_SEEN, "bili_frames")).get("skipped"), True)
+
 print(f"\n通过 {ok} · 失败 {fail}")
 sys.exit(1 if fail else 0)

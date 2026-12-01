@@ -547,7 +547,7 @@ GIVE_MAX = 10            # 一次最多要几条（再多没意义，也烧钱�
 GIVE_COOLDOWN_MIN = 5    # 两次 /give 之间冷却（防手滑连点）
 
 
-def build_give_prompt(n: int) -> str:
+def build_give_prompt(n: int, already: int = 0) -> str:
     """拼「手动跑一轮、只挑 N 条」的提示词。
 
     ⚠️ 章程必须**内联**：值班轮是最小权限 profile，没有文件系统，
@@ -602,6 +602,10 @@ def build_give_prompt(n: int) -> str:
         tail.append(
             f"⭐⭐ 编号 `[1]`~`[{n}]` 必须**跨消息连续、不重复、不跳号**（第 2 条私信接着上一条的号往下编），"
             "最后一条末尾附打分邀请。")
+    if already:
+        tail.append(
+            f"⭐ 今天这个时间点**已经送出去 {already} 条**了，这一轮只补**剩下的 {max(0, n - already)} 条**。"
+            "已经发过的 BV 会被去重闸拦掉，所以照常从 `[1]` 重新编号即可。")
     tail.append(
         f"挑完把 {n} 条私信发给我：每条给 BV 号 + 标题 + 一句为什么值得看，**每条都必须带链接**。"
         "实在发不出去就把原因写进报告。")
@@ -741,6 +745,12 @@ def spawn_round(prompt: str) -> int:
     ensure_mcp_patched()            # 补丁自愈：插件重装会把 mcp_server.py 冲回原版
     ensure_duty_profile()           # profile 自愈：缺那条 ⇒ 整轮起不来
     ensure_overlay_tools()          # 白名单自愈：别让改了 config 却不生效
+    # ⭐⭐ 2026-12-01 审计 P1：手工 /give 和定时投递是**两条独立的路**，
+    #    都只看 duty_busy()。而 run-lock.json 是插件在**轮次真跑起来之后**才写的，
+    #    从 spawn 到那一刻有几十秒空窗 ⇒ 两条路能各起一轮，抢同一批 B站 请求。
+    #    这里加一把很短的互斥锁，谁先拿到谁起。
+    if not _acquire_round_lock():
+        raise RuntimeError("刚刚已经起过一轮了（起轮锁还在），这次不起 —— 免得两个轮抢 B站 请求")
     cmd = [NODE, DSH_BIN, "--profile", "bili-duty", "--patch", str(OVERLAY), prompt]
     env = {**os.environ, "BILI_DUTY_HOME": str(DUTY),
            "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
@@ -753,6 +763,7 @@ def spawn_round(prompt: str) -> int:
                                 creationflags=flags)
     finally:
         log.close()
+        _release_round_lock()
     return proc.pid
 
 
@@ -816,6 +827,10 @@ AUTO_SEND_TIMES = ["11:30", "21:30"]   # 中午场 / 深夜场开始之前
 AUTO_SEND_PER = 10                     # 每次挑几条（用户 2026-11-25 指定 10 条）
 AUTO_SEND_MSGS = 4                     # 这 10 条要分几条私信发（每条 2~3 个视频，编号跨消息连续）
 AUTO_SEND_GRACE_MIN = 90               # 错过时间点后多久内仍补发（休眠/关机回来还赶得上）
+AUTO_SEND_MAX_TRIES = 3                # 一个时间点最多起几轮（没回执 / 只送出一部分就补）
+AUTO_SEND_RETRY_MIN = 10               # 两次尝试至少隔多久（别在 90 分钟里把 3 次烧光）
+ROUND_LOCK_TTL = 120                   # 起轮互斥锁的 TTL（起轮本身不到 1 秒）
+WORK_LOCK_TTL = 1800                   # 慢活互斥锁的 TTL（对话 300s + 对账 180s + 评分 180s）
 
 
 def _auto_send_due(now, sent: list) -> str | None:
@@ -834,33 +849,148 @@ def _auto_send_due(now, sent: list) -> str | None:
     return None
 
 
+DELIVERED = DUTY / "delivered.jsonl"
+
+
+def read_delivered() -> list:
+    """读投递台账（BV 主键，mcp_server 在**发成功那一刻**写的）。坏行跳过，不炸。"""
+    rows = []
+    try:
+        for ln in DELIVERED.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                rows.append(json.loads(s))
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return rows
+
+
+def _receipt_time(row) -> "datetime.datetime | None":
+    """台账里的 `at`（UTC ISO）→ 北京时间的 datetime。认不出来返回 None。"""
+    s = str(row.get("at") or "").strip()
+    if not s:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        return d.astimezone(BJ)
+    except Exception:
+        return None
+
+
+def slot_receipts(slot: str, rows: list) -> list:
+    """这个时间点**真正送出去**的条目：今天、且发出时刻落在 [slot, slot+宽限) 里。
+
+    ⚠️ 这是「起过轮」和「送到手」的分界线。以前 maybe_auto_send 一 spawn 就把 slot
+       记成已发 —— 那只能证明**进程起来了**。轮次因为 403 / 插件树加载失败 / 网络
+       崩掉时，那天中午就是一封私信都没有，而且**不会有任何报错**，下一跳到 21:30
+       还当上午发过了。
+    """
+    try:
+        h, m = (int(x) for x in slot.split(":"))
+    except Exception:
+        return []
+    start = h * 60 + m
+    today = now_bj().strftime("%Y-%m-%d")
+    got = []
+    for r in rows:
+        # ⚠️ 只认 `at` 一个来源：`date` 字段是给别的用途写的，两把尺万一不一致
+        #    （比如手工补过台账）就会自相矛盾。判不出时间的行一律不算送达。
+        dt = _receipt_time(r)
+        if dt is None or dt.strftime("%Y-%m-%d") != today:
+            continue
+        mins = dt.hour * 60 + dt.minute
+        if start <= mins < start + AUTO_SEND_GRACE_MIN:
+            got.append(r)
+    return got
+
+
 def maybe_auto_send(dry: bool) -> str:
-    """到点就起一轮值班。返回一句话（没到点 / 起不来都返回空或原因）。"""
+    """到点就起一轮值班；**看到投递回执才算送达**。
+
+    返回一句话（没到点 / 还在跑 / 起不来都返回空或原因）。
+
+    ⭐⭐ 2026-12-01 审计 P1-①：判定口径从「起过轮」改成「有回执」。
+        · 有满额回执          ⇒ 记成已送达，这个时间点结束；
+        · 有部分回执          ⇒ 补一轮（去重闸保证不重复发），最多 AUTO_SEND_MAX_TRIES 轮；
+        · 一条回执都没有      ⇒ 重试；用尽次数就记下「放弃」并留痕，别静默。
+    """
     if not AUTO_SEND_TIMES:
         return ""
     st = read_json(STATE, {}) or {}
     today = now_bj().strftime("%Y-%m-%d")
-    sent = list((st.get("autoSent") or {}).get(today) or [])
-    slot = _auto_send_due(now_bj(), sent)
+    confirmed = list((st.get("autoSent") or {}).get(today) or [])
+    slot = _auto_send_due(now_bj(), confirmed)
     if not slot:
         return ""
+
+    got = slot_receipts(slot, read_delivered())
+    have = len(got)
+
+    def _confirm(note: str) -> str:
+        auto = dict(st.get("autoSent") or {})
+        auto[today] = confirmed + [slot]
+        st["autoSent"] = auto
+        write_json(STATE, st)
+        append_log(note)
+        return note
+
+    if have >= AUTO_SEND_PER:
+        return _confirm(f"自动投递 {slot} 已确认送达 {have} 条")
+
+    tries_all = dict(st.get("autoTries") or {})
+    day = dict(tries_all.get(today) or {})
+    rec = dict(day.get(slot) or {})
+    n = int(rec.get("n") or 0)
+    last = float(rec.get("lastAt") or 0)
+    now_ts = now_bj().timestamp()          # ⚠️ 统一用 now_bj()，别混 time.time()：两把钟对不上
+
+    if n >= AUTO_SEND_MAX_TRIES:
+        if rec.get("gaveUp"):
+            return ""
+        rec["gaveUp"] = True
+        day[slot] = rec
+        tries_all[today] = day
+        st["autoTries"] = tries_all
+        if have:
+            write_json(STATE, st)
+            return _confirm(f"自动投递 {slot}：起了 {n} 轮，只送出 {have}/{AUTO_SEND_PER} 条，不再补")
+        write_json(STATE, st)
+        append_log(f"自动投递 {slot}：起了 {n} 轮都没有投递回执，今天放弃（看 duty.log）")
+        return f"（{slot} 起了 {n} 轮都没有投递回执，今天放弃 —— 看 duty.log）"
+
     if duty_busy():
         return ""                                    # 正在跑就别叠，下一跳再看
+    if last and now_ts - last < AUTO_SEND_RETRY_MIN * 60:
+        return ""                                    # 两次尝试之间留够时间
     if not OVERLAY.exists():
         return "（自动投递跳过：没有 headless-overlay.yml）"
     if dry:
-        return f"（预览）到点 {slot}，会起一轮挑 {AUTO_SEND_PER} 条"
+        return (f"（预览）到点 {slot}，会起一轮挑 {AUTO_SEND_PER} 条"
+                + (f"；已送达 {have} 条，这次补 {AUTO_SEND_PER - have} 条" if have else ""))
+
     try:
-        pid = spawn_round(build_give_prompt(AUTO_SEND_PER))
+        pid = spawn_round(build_give_prompt(AUTO_SEND_PER, already=have))
     except Exception as e:
         append_log(f"自动投递起轮失败：{e}")
         return f"（自动投递起轮失败：{e}）"
-    auto = dict(st.get("autoSent") or {})
-    auto[today] = sent + [slot]
-    st["autoSent"] = auto
+
+    rec["n"] = n + 1
+    rec["lastAt"] = round(now_ts, 3)
+    rec["pid"] = pid
+    rec["gaveUp"] = False
+    day[slot] = rec
+    tries_all[today] = day
+    st["autoTries"] = tries_all
     write_json(STATE, st)
-    append_log(f"自动投递 {slot} → pid {pid}（{AUTO_SEND_PER} 条）")
-    return f"到点 {slot}，已起一轮挑 {AUTO_SEND_PER} 条（pid {pid}）"
+    append_log(f"自动投递 {slot} → pid {pid}（第 {n + 1} 次，已送达 {have}/{AUTO_SEND_PER}）")
+    return (f"到点 {slot}，已起一轮挑 {AUTO_SEND_PER} 条"
+            f"（第 {n + 1} 次，已送达 {have} 条，pid {pid}）")
 
 
 def cmds():
@@ -875,26 +1005,35 @@ def cmds():
 
 
 CONSOLE_LOG = DUTY / "console.log"
+
+# ⭐⭐ 2026-12-01 审计 P1：原来是**一把** 300 秒的锁包住整个扫描 —— 包括对账(180s)、
+#    偏好(120s)、评分(180s)、对话(300s)。最坏情况远超 300 秒，锁一过期下一跳就能进来
+#    把同一批消息再处理一遍（重复回话）；而且这期间私信完全扫不动。
+#    现在拆成三把，各管一段：
+#      console.lock  轮询锁：只包「拉私信 + 判定新旧」，很快
+#      work.lock     慢活锁：对账 / 偏好 / 评分 / 对话 / 回话，拿到之后轮询锁立刻放掉
+#      round-spawn   起轮锁：手工 /give 和定时投递共用，堵住 run-lock 那几十秒空窗
 LOCK = DUTY / "console.lock"
+WORK_LOCK = DUTY / "work.lock"
+ROUND_LOCK = DUTY / "round-spawn.lock"
 
 
-def acquire_lock(ttl: int = 300) -> bool:
-    """跨进程互斥：计划任务每 1 分钟一次，碰上上一轮还没跑完就会**重复回同一条命令**
-    （2026-11-05 实测：/kw 回了两次）。用 O_EXCL 建锁文件，拿不到就跳过本次。"""
+def _grab(path: pathlib.Path, ttl: int) -> bool:
+    """O_EXCL 建锁；拿到 True。超时残留会被清掉。"""
     import time as _t
     try:
-        if LOCK.exists():
+        if path.exists():
             try:
-                age = _t.time() - LOCK.stat().st_mtime
+                age = _t.time() - path.stat().st_mtime
             except Exception:
                 age = 0
             if age < ttl:
                 return False
             try:
-                LOCK.unlink()
+                path.unlink()
             except Exception:
                 pass
-        fd = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.write(fd, str(os.getpid()).encode())
         os.close(fd)
         return True
@@ -904,11 +1043,39 @@ def acquire_lock(ttl: int = 300) -> bool:
         return True          # 建不了锁就照常跑（fail-open），别让控制台瘫掉
 
 
-def release_lock() -> None:
+def _drop(path: pathlib.Path) -> None:
     try:
-        LOCK.unlink()
+        path.unlink()
     except Exception:
         pass
+
+
+def acquire_lock(ttl: int = 300) -> bool:
+    """跨进程互斥：计划任务每 1 分钟一次，碰上上一轮还没跑完就会**重复回同一条命令**
+    （2026-11-05 实测：/kw 回了两次）。用 O_EXCL 建锁文件，拿不到就跳过本次。"""
+    return _grab(LOCK, ttl)
+
+
+def release_lock() -> None:
+    _drop(LOCK)
+
+
+def acquire_work_lock(ttl: int = WORK_LOCK_TTL) -> bool:
+    """慢活互斥：对账 / 偏好 / 评分 / 对话 / 回话。"""
+    return _grab(WORK_LOCK, ttl)
+
+
+def release_work_lock() -> None:
+    _drop(WORK_LOCK)
+
+
+def _acquire_round_lock(ttl: int = ROUND_LOCK_TTL) -> bool:
+    """起轮互斥：手工 /give 与定时投递共用。"""
+    return _grab(ROUND_LOCK, ttl)
+
+
+def _release_round_lock() -> None:
+    _drop(ROUND_LOCK)
 
 
 def append_log(line: str) -> None:
@@ -1486,6 +1653,26 @@ async def run(dry: bool, simulate: str | None) -> None:
 
     newest = max(m["ts"] for m in incoming)
     fresh = [m for m in incoming if m["ts"] > last_ts and m["key"] not in handled]
+    if not fresh:
+        return
+
+    # ⭐⭐ 2026-12-01 审计 P1：轮询锁到此为止，慢活另开一把锁。
+    if not acquire_work_lock():
+        append_log("慢活还在跑（对账/评分/对话），这一跳先跳过，消息留到下一跳")
+        return
+    # 拿到慢活锁之后再读一次 handled —— 上面那一小段里可能已经被处理掉了
+    _st2 = read_json(STATE, {}) or {}
+    _done2 = set(_st2.get("handled") or [])
+    fresh = [m for m in fresh if m["key"] not in _done2]
+    if not fresh:
+        return
+    if not dry:
+        # ⭐ 先 claim 再干活：慢活跑到一半崩了，也不会把同一条消息再处理一遍
+        _claim = dict(_st2)
+        _claim["lastTs"] = max(int(_st2.get("lastTs") or 0), newest)
+        _claim["handled"] = list(_done2 | {m["key"] for m in fresh})[-200:]
+        write_json(STATE, _claim)
+    release_lock()
 
     # ⭐ 每次扫都顺手对一次账（报告 vs 判重表）—— 纯读文件，没缺口就零成本
     if RECONCILE.exists() and not dry:
@@ -1641,6 +1828,7 @@ async def run(dry: bool, simulate: str | None) -> None:
         merged["lastScan"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         merged["handled"] = list(handled)[-200:]
         write_json(STATE, merged)
+    release_work_lock()
 
 
 def main() -> None:
@@ -1709,6 +1897,7 @@ def main() -> None:
         raise SystemExit(1)
     finally:
         release_lock()
+        release_work_lock()          # 慢活锁的兜底：中途抛异常也不会把下一跳堵死
 
 
 if __name__ == "__main__":
