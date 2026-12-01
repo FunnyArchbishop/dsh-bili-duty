@@ -687,6 +687,17 @@ async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
     info = await v.get_info()
     aid = info["aid"]
 
+    # ⭐⭐ 2026-12-01：同一个视频只留一条评论（用户实测被回了 3 次）
+    try:
+        if bvid in _replied_bvids():
+            return json.dumps({
+                "success": False, "sent": False, "blocked_by": "duplicate",
+                "error": f"{bvid} 下已经留过评论了 ⇒ 这次不发（同一个视频只留一条）。"
+                         "他后来又 @ 了的话，在报告里写一句就够，不需要再评论一次。",
+            }, ensure_ascii=False)
+    except Exception as e:
+        print(f"[bili-duty] 评论去重检查出错（已放行）：{e}", file=sys.stderr)
+
     try:
         if rpid == 0:
             # 发表新评论
@@ -714,6 +725,7 @@ async def bili_reply(bvid: str, text: str, rpid: int = 0, root: int = 0) -> str:
         #    （lib/verify.mjs）也要拿它去 B站 查公开可见性。只回 success 的话那条链是断的。
         #（2026-10-16 审查修：原实现把上面的 result 丢掉了）
         out = {"success": True, "message": "评论发送成功"}
+        _record_replied(bvid)      # ⭐ 记下来：同一个视频下次不再评论
         _ledger_append(text, bvid, result.get("rpid") if isinstance(result, dict) else None)
         if isinstance(result, dict):
             for key in ("rpid", "rpid_str", "root", "parent"):
@@ -1234,6 +1246,60 @@ def _delivered_bvids() -> set:
     except Exception:
         pass
     return got
+
+
+def _replied_file():
+    """自己记的「已评论过的视频」列表。"""
+    return DUTY_HOME / "replied-comments.txt"
+
+
+def _replied_bvids() -> set:
+    """已经发过评论的 BV（同一个视频只留一条评论）。
+
+    2026-12-01 用户截图：`BV1iLxw6cEPV` 被回复了 3 次（11-18 / 11-20 / 12-01），
+    第三次还跟前两次重复 —— 因为闸门只挂在私信上，评论那条路没有任何检查，
+    而 @ 通知不会因为回复过就消失，每轮查 @ 都能看到它。
+
+    来源两处：
+      1. 判重表 seen.md：评论记录**没有独立表**，就写在判重表里，靠最后一列区分 ——
+             `| 日期 | BV | 标题…｜评论 rpid=xxx root=xxx | UP | 评论 |`
+         所以判法是「最后一列是 `评论` 且第二列是 BV」。
+         （第一版我以为是独立的「评论记录」表、第一列是 BV，结果一条都认不出来 ✗
+           2026-12-01 用真实数据一验就露馅：共 0 个。）
+      2. replied-comments.txt（每次发成功自己记一行）。
+    """
+    got: set = set()
+    try:
+        for line in (DUTY_HOME / "seen.md").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 6:
+                continue
+            cells = parts[1:-1]                       # [日期, BV, 标题, UP, 状态]
+            if len(cells) < 5:
+                continue
+            if cells[-1] == "评论" and _BV_RE.fullmatch(cells[1]):
+                got.add(cells[1])                     # 判重表里状态=评论的那行
+            elif _BV_RE.fullmatch(cells[0]):
+                got.add(cells[0])                     # 兼容独立评论记录表（第一列就是BV）
+    except Exception:
+        pass
+    try:
+        for ln in _replied_file().read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if _BV_RE.fullmatch(s):
+                got.add(s)
+    except Exception:
+        pass
+    return got
+
+
+def _record_replied(bvid: str) -> None:
+    """评论发成功之后记一行（下次同一个视频就不再评论）。"""
+    try:
+        with _replied_file().open("a", encoding="utf-8") as f:
+            f.write(str(bvid) + "\n")
+    except Exception:
+        pass
 
 
 def _record_sent(text: str) -> None:

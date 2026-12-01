@@ -120,6 +120,24 @@ eq("BV 号也算链接", m._items_missing_link("[1] x\nBV1zzzzzzzzz · 理由"),
 eq("光有标题没链接", m._items_missing_link("[1] 只有标题"), [1])
 eq("编号重复也能各自校验", m._items_missing_link("[3] a\nBV1zzzzzzzzz\n[3] b"), [3])
 
+print("\n=== 9. 评论去重（同一个视频只留一条评论）===")
+# 真实格式：评论记录**没有独立表**，就写在判重表里、最后一列是「评论」
+(tmp / "seen.md").write_text(
+    "| 日期 | BV | 标题 | UP | 状态 |\n"
+    "|---|---|---|---|---|\n"
+    "| 2026-11-18 | BV1aaaaaaaaa | 标题甲 | UP | 挑了 |\n"
+    "| 2026-11-18 | BV1aaaaaaaaa | 标题甲｜评论 rpid=111 root=0 | UP | 评论 |\n"
+    "| 2026-11-19 | BV1bbbbbbbbb | 标题乙 | UP | 挑了 |\n"
+    "| 2026-11-20 | BV1ddddddddd | 标题丙 | UP | 跳过 |\n",
+    encoding="utf-8")
+replied = m._replied_bvids()
+print("   已评论过的:", sorted(replied))
+eq("状态=评论 的算已评论", "BV1aaaaaaaaa" in replied, True)
+eq("只是挑了、没评论的不算", "BV1bbbbbbbbb" in replied, False)
+eq("跳过的不算", "BV1ddddddddd" in replied, False)
+m._record_replied("BV1ccccccccc")
+eq("_record_replied 记账后算已评论", "BV1ccccccccc" in m._replied_bvids(), True)
+
 print(f"\n通过 {ok} · 失败 {fail}")
 if fail:
     sys.exit(1)
