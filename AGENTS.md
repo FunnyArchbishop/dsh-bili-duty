@@ -94,6 +94,7 @@ Everything stateful lives here. `DUTY` is resolved as
 `headless-overlay.yml` | upstream plugin / `ensure_overlay_tools()` | duty round | `--patch` layer: service switches + **`BILI_MCP_TOOLS` whitelist** |
 `mcp_server.py` | `应用补丁.py` / `ensure_mcp_patched()` | duty round | must be byte-identical to `patches/mcp_server/patched.py` |
 `sent-bvids.txt` | `mcp_server` on successful DM | `mcp_server` | **only reliable "already delivered" source** |
+`delivered.jsonl` | `mcp_server` on successful DM | `评分.mjs` | **delivery ledger, BV is the primary key** — where `3=10` resolves to a real video (§3.5) |
 `replied-comments.txt` | `mcp_server` on successful comment | `mcp_server` | per-video comment dedup |
 `run-lock.json` | upstream plugin | console | `{pid,ts}`; **judge by pid, not mtime** |
 `console.lock` | console | both | `O_EXCL` mutex, 300 s TTL |
@@ -149,6 +150,31 @@ __FEEDBACK__ {"rows":2,"scores":[…],"texts":[…],"asks":1,"added":["x"],"remo
 
 The console parses it into a human receipt. If you change the payload, change
 `parse_feedback()` too.
+
+### 3.5 `delivered.jsonl` — the delivery ledger (BV is the primary key)
+
+```json
+{"bv":"BV1…","n":3,"seq":7,"date":"2026-12-01","at":"2026-12-01T03:30:00Z","title":"…"}
+```
+
+- **`bv` is the primary key**: one video, one row, ever. Re-delivering the same BV appends nothing.
+  (Owner's call, 2026-12-01: *"ID 就用视频号"* — no parallel numbering scheme.)
+- `n` = its `[N]` in that particular message; `seq` = which message of the day (1-based).
+  Together they let `评分.mjs` turn `3=10` into a real BV.
+- `date` is Beijing time (matches `seen.md`); `at` is UTC ISO (matches `ratings.jsonl`) for ordering.
+- Written by `_delivery_ledger_append()` inside `_record_sent()`, i.e. **only after a send
+  actually succeeded** — the same moment `sent-bvids.txt` is appended.
+- Broken lines are skipped rather than fatal; `自检.py` reports bad lines and duplicate BVs.
+
+**Why it exists.** Attribution used to be reverse-engineered from DM text
+(`buildBatches()` scraping `[N] … BV` out of sent messages). That history is paginated
+(20–50 messages), so batches silently went missing — and `batchForMsg()` ended with
+`return pick || batches[batches.length - 1]`, falling back to **the newest batch**. A reply
+that predated every delivery therefore got attributed to the latest one. Now attribution is
+a lookup, and `batchForMsg()` returns `null` when nothing precedes the reply.
+
+`buildBatches()` still falls back to the old scraping (`legacyBatches()`) **only when the
+ledger is empty** — so a machine that has not been upgraded yet keeps its history.
 
 ---
 
@@ -326,11 +352,11 @@ they are told to fix. **To ask "what state is this machine actually in?", run th
 & $py -X utf8 bili-profile/自检.py --fix    # also re-copy the three mcp_server.py copies
 ```
 
-It checks 10 things in one pass (patch-set fingerprints, all three live `mcp_server.py` copies,
-the installed `index.js`, both profile entries, the overlay whitelist, `config.json:dmUid`) and
-exits non-zero on any FAIL. It exists because the individual self-healing functions are
-*reactive and silent*: on 2026-12-01 an audit found three simultaneous drifts that no error
-message had ever mentioned.
+It checks 11 things in one pass (patch-set fingerprints, all three live `mcp_server.py` copies,
+the installed `index.js`, both profile entries, the overlay whitelist, `config.json:dmUid`,
+and `delivered.jsonl` integrity) and exits non-zero on any FAIL. It exists because the
+individual self-healing functions are *reactive and silent*: on 2026-12-01 an audit found
+three simultaneous drifts that no error message had ever mentioned.
 
 **Diagnostic shortcut**: `node <dsh>/lib/bin.js --profile bili-duty --patch <overlay> "reply OK only"`
 (exposed as `_dev/_手动跑最小轮.py`). Exit 0 + `OK` means the profile loads; any stderr means
@@ -413,7 +439,7 @@ Prefer `duty.md` for taste ("technical + interesting"), `keywords` for coverage.
 
 ### Check the deployment
 ```powershell
-& $py -X utf8 bili-profile/自检.py          # 10 checks, exits non-zero on FAIL
+& $py -X utf8 bili-profile/自检.py          # 11 checks, exits non-zero on FAIL
 & $py -X utf8 bili-profile/自检.py --fix    # + re-copy the mcp_server.py copies
 ```
 Run it after any `dsh plugin` operation, before blaming content logic for missing DMs.
@@ -457,18 +483,19 @@ The tracked `.patch` no longer reproduces the shipped file | `patched.py` was ed
 
 ## 11. Testing
 
-Offline, no network, no real DMs. Total ≈ 247 assertions.
+Offline, no network, no real DMs. Total ≈ 275 assertions.
 
 ```powershell
 $py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
 node bili-profile/测评分.mjs
 node bili-profile/测降权.mjs
+node bili-profile/测归属.mjs                # `3=10` → 哪个 BV（delivered.jsonl 归属）
 node bili-profile/测报告不被砍.mjs          # ⚠️ reads the INSTALLED index.js, not the repo copy
 & $py -X utf8 bili-profile/测控制台.py     # includes scheduled-delivery + help layout
 & $py -X utf8 bili-profile/测去重.py       # drives patches/mcp_server/patched.py directly
 & $py -X utf8 bili-profile/测追问.py
 & $py -X utf8 bili-profile/测闸门.py
-& $py -X utf8 bili-profile/测出站闸.py     # recipient / comment authorship / metadata gates
+& $py -X utf8 bili-profile/测出站闸.py     # recipient / comment authorship / metadata / ledger
 & $py -X utf8 bili-profile/测托盘.py
 ```
 
@@ -478,10 +505,14 @@ Notes:
   9 checks whenever the `index.js` patch is not deployed — that is a real deployment signal,
   not a flaky test. (Overriding it to point at `patches/index_js/patched.js` tests the patch
   itself and will pass; do that only when you are editing the patch.)
+- `测归属.mjs` sets `BILI_SCORING_HOME` to a temp dir **before** dynamically importing
+  `评分.mjs` (a static `import` would be hoisted and read the wrong home), then feeds it
+  hand-written `delivered.jsonl` fixtures. Its key regression: a reply timestamped *before*
+  every delivery must yield `null`, not the newest batch.
 - `测去重.py` sets `BILI_DUTY_HOME` to a temp dir **before** importing `patched.py`.
 - `测出站闸.py` stubs `session.get_at` / `session.send_msg` / `comment.send_comment` /
   `_fetch_meta` and asserts on **call counts**, so "zero outbound" is actually measured.
-  Its `reset()` also deletes `sent-bvids.txt` so cases stay independent.
+  Its `reset()` also deletes `sent-bvids.txt` / `delivered.jsonl` so cases stay independent.
 - `测托盘.py` builds real `tk.Button`s and calls the unbound `App.sync_buttons()`;
   it never instantiates `App` (that would start the poller and spawn rounds).
 - `测控制台.py` forces `SIMULATE` so `/give` never spawns a real round.

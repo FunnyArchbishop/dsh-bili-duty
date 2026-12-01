@@ -192,6 +192,31 @@ try:
 except Exception as e:
     add("FAIL", "config.json", f"读不出来：{e}", "检查文件是否为合法 JSON")
 
+# ── 6. 投递台账（BV 主键）─────────────────────────────────────────────
+print("⑥ 投递台账")
+# 台账是 `评分.mjs` 判归属的唯一依据。脏了不会报错，只会把 `3=10` 记到别的视频上。
+LEDGER = DUTY / "delivered.jsonl"
+if not LEDGER.exists():
+    add("WARN", "delivered.jsonl", "还不存在（装这批改动之后还没发过私信）", "发一次私信就会自己建")
+else:
+    bad_lines, rows = 0, []
+    for ln in LEDGER.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            rows.append(json.loads(s))
+        except Exception:
+            bad_lines += 1
+    bvs = [str(r.get("bv")) for r in rows]
+    dup = len(bvs) - len(set(bvs))
+    if bad_lines:
+        add("FAIL", "delivered.jsonl", f"{bad_lines} 行解析不了", "修掉坏行（其余行仍可用）")
+    elif dup:
+        add("FAIL", "delivered.jsonl", f"{dup} 个 BV 重复入账（BV 应是主键）", "去重后再用；否则归属会打架")
+    else:
+        add("OK", "delivered.jsonl", f"{len(rows)} 条，BV 无重复")
+
 # ── 汇总 ───────────────────────────────────────────────────────────────
 ICON = {"OK": "  ok ", "WARN": " warn", "FAIL": " FAIL"}
 print()

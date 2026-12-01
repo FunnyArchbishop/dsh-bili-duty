@@ -70,6 +70,7 @@ def reset():
     # 发成功会写去重账，不清掉的话下一条用例会被「以前推过」挡住（那是正确行为，只是用例要独立）
     (tmp / "sent-bvids.txt").unlink(missing_ok=True)
     (tmp / "replied-comments.txt").unlink(missing_ok=True)
+    (tmp / "delivered.jsonl").unlink(missing_ok=True)
 
 
 async def fake_get_at(credential=None, **kw):
@@ -300,6 +301,57 @@ AT["items"] = [at_item(OWNER, OWNER_RPID, BV_OK)]
 r = call_reply(BV_OK, "写得真好", OWNER_RPID)
 eq("没有 dmUid ⇒ 拒（认不出主人）", r.get("success"), False)
 eq("没有 dmUid ⇒ 零出站", len(CALLS["send_comment"]), 0)
+
+print("\n=== 7. 投递台账：BV 就是主键 ===")
+# 使用者 2026-12-01 定调「ID 就用视频号」—— 台账一条视频一行，BV 是主键，
+# 顺带记着它出现在哪一封私信的第几号，`评分.mjs` 靠这个把 `3=10` 对到正确的视频上。
+
+
+def ledger():
+    p = tmp / "delivered.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+write_config({"dmUid": OWNER, "excludeWords": []})
+reset()
+for bv in bvs_of(2):
+    METAS[bv] = meta("标题" + bv[-1])
+r = call_dm(dm_text(2), OWNER)
+eq("两封里的第一条：发出去了", r.get("success"), True)
+rows = ledger()
+eq("台账写了 2 行（一条视频一行）", len(rows), 2)
+eq("主键就是 BV", sorted(x["bv"] for x in rows), sorted(bvs_of(2)))
+eq("编号照原样记下来", [x["n"] for x in rows], [1, 2])
+eq("同一个 seq（同一封私信归成一批）", len({x["seq"] for x in rows}), 1)
+truthy("带标题", all(x["title"].startswith("标题") for x in rows))
+truthy("带时间戳（UTC ISO）", all(str(x["at"]).endswith("Z") for x in rows))
+
+reset()
+for bv in bvs_of(2):
+    METAS[bv] = meta("标题" + bv[-1])
+call_dm(dm_text(2), OWNER)          # 同一批再发一次：去重闸会拦，但不该写重复账
+reset_before = len(ledger())
+r = call_dm(dm_text(2), OWNER)
+eq("同一批重发被去重闸拦住", r.get("success"), False)
+eq("台账没有新增（BV 是主键，不重复入账）", len(ledger()), reset_before)
+
+print("\n=== 8. 第二封私信 ⇒ seq 递增 ===")
+reset()
+METAS[bvs_of(1)[0]] = meta("标题a")
+call_dm(dm_text(1), OWNER)
+seq1 = {x["seq"] for x in ledger()}
+# 换一批新 BV（改第 1 条的 BV，避开去重闸）
+bv_old = "BV1" + "a" * 9
+bv_new = "BV1zzzzzzzzz"
+METAS[bv_new] = meta("标题z")
+r = call_dm(f"[1] 标题z\nhttps://www.bilibili.com/video/{bv_new} · 理由", OWNER)
+eq("第二条也发出去了", r.get("success"), True)
+seq_all = [x["seq"] for x in ledger()]
+eq("台账共 2 行", len(seq_all), 2)
+eq("第二封的 seq 比第一封大", max(seq_all) > min(seq_all), True)
+eq("同一天 seq 从 1 开始", min(seq_all), 1)
 
 print(f"\n通过 {ok} · 失败 {fail}")
 sys.exit(1 if fail else 0)

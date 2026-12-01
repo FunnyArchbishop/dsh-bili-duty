@@ -1207,6 +1207,81 @@ def _sent_file():
     return DUTY_HOME / "sent-bvids.txt"
 
 
+def _ledger_file():
+    """投递台账：**以 BV 为主键**，一条视频一行。
+
+    2026-12-01 使用者定调：「ID 就用视频号」—— 不另造一套编号体系，BV 本身就是身份。
+
+    为什么需要它：`评分.mjs` 以前是**从私信正文倒推** `[N] → BV` 的。私信历史是分页拉的
+    （一次 20~50 条），历史一缺批次就缺；更糟的是找不到时会「回落到最后一批」，
+    于是早先给某条打的分会被算到后来那批同名编号的视频上，把口味画像喂错。
+    有了这张账，归属是**查出来的**，不是猜出来的。
+    """
+    return DUTY_HOME / "delivered.jsonl"
+
+
+# 一封私信里的一个条目：`[3] 标题` … 后面某处出现 BV（可能在下一行的链接里）
+_LEDGER_ITEM = re.compile(r"\[(\d{1,2})\]([\s\S]{0,400}?)(BV[0-9A-Za-z]{10})")
+
+
+def _ledger_items(text: str) -> list:
+    """从一封私信正文里抽出 [(编号, BV, 标题)]，按出现顺序。
+
+    正文形如：
+        [1] 标题一
+        https://www.bilibili.com/video/BV1xxxxxxxxx · 理由
+    中间那段（`[\s\S]{0,400}?`）取到第一个 BV 之前，再砍掉 URL 和「· 理由」就是标题。
+    """
+    out = []
+    for m in _LEDGER_ITEM.finditer(str(text or "")):
+        head = re.split(r"https?://", m.group(2) or "")[0]
+        head = re.split(r"[·\u00b7]", head)[0]
+        title = " ".join(head.split()).strip(" :：、.-—")
+        out.append((int(m.group(1)), m.group(3), title[:90]))
+    return out
+
+
+def _delivery_ledger_append(text: str) -> None:
+    """把这一封私信里的条目写进 delivered.jsonl（BV 主键；已经在账上的不再写）。
+
+    `seq` = 当天第几封私信 —— 同一封里的 [1][2][3] 靠它归成一批。
+    `date` 用北京时间（和 seen.md 一致），`at` 用 UTC ISO（排序用，和 ratings.jsonl 一致）。
+    """
+    items = _ledger_items(text)
+    if not items:
+        return
+
+    rows = []
+    try:
+        for ln in _ledger_file().read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rows.append(json.loads(ln))
+            except Exception:
+                continue                      # 坏行跳过，别让一行脏数据堵住整张账
+    except Exception:
+        rows = []
+
+    have = {str(r.get("bv")) for r in rows}
+    today = _duty_today_str()
+    seq = max([int(r.get("seq") or 0) for r in rows if str(r.get("date")) == today] or [0]) + 1
+    now = (_dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z")
+
+    new = []
+    for n, bv, title in items:
+        if bv in have:                        # BV 是主键 ⇒ 一条视频只入账一次
+            continue
+        have.add(bv)
+        new.append({"bv": bv, "n": n, "seq": seq, "date": today, "at": now, "title": title})
+    if not new:
+        return
+    with _ledger_file().open("a", encoding="utf-8") as f:
+        for r in new:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
 def _delivered_bvids() -> set:
     """「已经推送过」的 BV。
 
@@ -1316,16 +1391,23 @@ def _record_replied(bvid: str) -> None:
 
 
 def _record_sent(text: str) -> None:
-    """发成功之后，把正文里的 BV 记进 sent-bvids.txt（去重闸的唯一可靠来源）。"""
+    """发成功之后记两笔账（两笔都是「唯一可靠来源」）：
+
+    ① `sent-bvids.txt` —— 去重闸用（BV 列表）。
+    ② `delivered.jsonl` —— 评分归属用（BV 主键 + 编号 + 哪封 + 什么时候）。
+    """
     try:
         bvs = list(dict.fromkeys(_BV_RE.findall(text)))
-        if not bvs:
-            return
-        with _sent_file().open("a", encoding="utf-8") as f:
-            for bv in bvs:
-                f.write(bv + "\n")
-    except Exception:
-        pass
+        if bvs:
+            with _sent_file().open("a", encoding="utf-8") as f:
+                for bv in bvs:
+                    f.write(bv + "\n")
+    except Exception as e:
+        print(f"[bili-duty] sent-bvids 写入出错（不影响发送）：{e}", file=sys.stderr)
+    try:
+        _delivery_ledger_append(text)
+    except Exception as e:
+        print(f"[bili-duty] 投递台账写入出错（不影响发送）：{e}", file=sys.stderr)
 
 
 def _items_missing_link(text: str) -> list:

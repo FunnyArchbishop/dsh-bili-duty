@@ -477,8 +477,39 @@ function parseMessage(text) {
   return []
 }
 
-// ── 从私信里还原每一批的 [N] → BV 清单 ──────────────────────────────────
+// ── 投递台账：BV 就是主键（使用者 2026-12-01 定调「ID 就用视频号」）──────────
+// 以前这里是从私信正文里**倒推** `[N] → BV` 的：私信历史是分页拉的（一次 20~50 条），
+// 历史一缺批次就缺；更糟的是 batchForMsg 找不到时会回落到「最后一批」，
+// 于是早先给某条打的分会被算到后来那批同名编号的视频上，把口味画像喂错。
+// 现在归属从 delivered.jsonl **查**出来 —— 那是由 mcp_server 在**发成功那一刻**写的账。
+const DELIVERED = path.join(DUTY, 'delivered.jsonl')
+
+function loadDelivered() {
+  try {
+    return fs.readFileSync(DELIVERED, 'utf8').split('\n').map((s) => s.trim()).filter(Boolean)
+      .map((s) => { try { return JSON.parse(s) } catch { return null } })
+      .filter((r) => r && r.bv)
+  } catch { return [] }
+}
+
 function buildBatches(msgs) {
+  const bySeq = new Map()          // seq → { at, items: Map<n,{bvid,title,up}> }
+  for (const r of loadDelivered()) {
+    const seq = Number(r.seq) || 0
+    if (!bySeq.has(seq)) bySeq.set(seq, { at: 0, items: new Map() })
+    const b = bySeq.get(seq)
+    const t = Date.parse(r.at)
+    if (Number.isFinite(t) && t / 1000 > b.at) b.at = t / 1000
+    const n = Number(r.n)
+    if (n >= 1) b.items.set(n, { bvid: r.bv, title: r.title || r.bv, up: r.up || '' })
+  }
+  const batches = [...bySeq.values()].filter((b) => b.items.size).sort((a, b) => (a.at || 0) - (b.at || 0))
+  // 台账还是空的（没升级过的机器 / 从没发过私信）⇒ 退回旧办法，别让历史打分全丢
+  return batches.length ? batches : legacyBatches(msgs)
+}
+
+/** 旧办法：从私信正文倒推 `[N] → BV`。**只作兼容兜底**，新数据一律走台账。 */
+function legacyBatches(msgs) {
   const batches = []      // [{ at, items: Map<n,{bvid,title,up}> }]
   let cur = null
   for (const m of msgs) {
@@ -499,7 +530,9 @@ function buildBatches(msgs) {
 function batchForMsg(batches, ts) {
   let pick = null
   for (const b of batches) if (!b.at || b.at <= ts) pick = b
-  return pick || batches[batches.length - 1] || null
+  // ⚠️ 不再回落到「最后一批」：没有比这条回复更早的投递 ⇒ 就是判不出来。
+  //    判不出来时上层打印「第 N 条在这批清单里找不到」并跳过 —— 比算错一条好得多。
+  return pick
 }
 
 // ── RATINGS 报告 ─────────────────────────────────────────────────────────
@@ -817,6 +850,7 @@ export {
   parseMessage, extractGoodKeywords, extractBadKeywords, applyKeywordPatch, writeReport, loadLedger,
   polarityOf, repeatedPhrases, titlePhrases, learnBuffer,
   titleCandidates, makeQuestion, enqueueQuestion, demote,
+  buildBatches, batchForMsg, legacyBatches, loadDelivered,
 }
 
 if (import.meta.main) {
