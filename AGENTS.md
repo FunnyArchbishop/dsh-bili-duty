@@ -1,0 +1,442 @@
+# AGENTS.md
+
+Engineering notes for AI agents maintaining, refactoring or debugging **dsh-bili-duty**.
+
+This repo is a **thin operational layer** around two upstream DSH plugins. It does not
+re-implement "browse Bilibili". It adds the three things upstream lacks: a **gated exit**,
+a **feedback loop**, and a **manual control surface**.
+
+Read §0 and §8 before touching anything. Most of the file formats here are *contracts*
+consumed by the upstream plugin; changing a format silently breaks it.
+
+---
+
+## 0. Non-negotiables
+
+1. **Do not fork the upstream plugins.** Two files are patched
+   (`vendor/bilibili-mcp/mcp_server.py`, `index.js`). Everything else must live in
+   `bili-profile/` or `patches/`.
+2. **Safety lives in code, not in prompts.** Advice in `duty.md` is a soft constraint.
+   Anything that must never happen needs a gate in `mcp_server.py` (§5).
+3. **The duty profile is deliberately minimal-privilege** — no filesystem, no shell,
+   no network for the model inside a duty round. Never "fix" a missing capability by
+   widening that profile; add a narrow tool instead.
+4. **`seen.md` and `out/<date>.md` are upstream-owned contracts.** The host counts
+   `### BV…` lines in the daily report to compute quota. Never change those formats.
+5. **A duty round must be async.** One round takes 2–5 min; the console scans DMs every
+   15–60 s. Never make the console block on a round.
+6. **Never send a comment to anyone but the account owner.** Dedup and authorship checks
+   are in §5.6.
+7. **All writes are idempotent or guarded.** Every scheduled script may run twice
+   (scheduled task + tray poller race for the same lock).
+8. **Windows specifics are load-bearing** — see §12. Line endings, PEP/console subsystem,
+   and PowerShell quoting have each broken this project more than once.
+9. **Never commit** credentials, `local.json`, `persona.md`, `画像*.md`, `duty.md`,
+   `*.vbs` with absolute paths, session exports, or anything under `_dev/`.
+10. **Run the tests before and after any change** (§11). They are offline and take ~15 s.
+
+---
+
+## 1. System map
+
+```
+┌─────────────── duty round (upstream plugin spawns it) ───────────────┐
+│ dsh --profile bili-duty --patch ~/.dsh/bili-duty/headless-overlay.yml │
+│ cwd = ~/.dsh/bili-duty                                                │
+│ tools = B站 read-only + 3 narrow write tools + gates in mcp_server.py │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │ DMs: "1=10 3=11 5=-1 4 color is nice"
+┌───────────────────────────────▼──────────────────────────────────────┐
+│ 私信控制台.py  (DM console, runs every 15s from tray / 60s from task) │
+│  1 lock → 2 fetch → 3 heartbeat → 4 reconcile → 5 render prefs        │
+│  6 ingest+receipt → 7 ask follow-up → 8 dispatch each message         │
+│  Dispatch priority: keyword cmds > ask answers > /commands > ratings >│
+│                     chat                                              │
+│  Also OWNS scheduled delivery (11:30 / 21:30) — see §4.2              │
+└───────────────────────────────┬──────────────────────────────────────┘
+                                │ keywords + prefs + verdict tags
+┌───────────────────────────────▼──────────────────────────────────────┐
+│ config.json:keywords → next round's search direction                  │
+│ duty.md PREFS block  → next round's rules (re-read every round)        │
+└──────────────────────────────────────────────────────────────────────┘
+
+托盘控制台.py (tray, resident): polls the console every 15s, shows state,
+starts/stops the DSH host, and heals the deployment (§6).
+```
+
+Two independent clocks matter:
+
+- **DM ingestion**: every 15 s (tray alive) / 60 s (scheduled task only).
+- **Content delivery**: 11:30 and 21:30 Beijing time (§4.2).
+
+---
+
+## 2. Runtime layout — `~/.dsh/bili-duty/`
+
+Everything stateful lives here. `DUTY` is resolved as
+`$BILI_DUTY_HOME` > `local.json:dutyHome` > `~/.dsh/bili-duty`.
+
+| File | Writer | Reader | Contract |
+|---|---|---|---|
+`config.json` | upstream settings UI / our scripts | both | **single source of truth** for `keywords`, `perDay`, `dmMode`, `dmUid`, `excludeWords`, window switches |
+`duty.md` | owner (hand-edited) / `偏好.mjs` | duty round **every round** | charter incl. auto-generated `<!-- PREFS:BEGIN…END -->` block |
+`persona.md` | owner | duty round / chat rounds | speaking style |
+`seen.md` | duty round (`duty_seen_append`) | us | two logical tables in one file, distinguished by the **last** column: `挑了`/`跳过`/`评论` |
+`out/<YYYY-MM-DD>.md` | duty round / `对账补记.mjs` | host (quota) | host counts `^#{2,3}\s*BV…` lines |
+`ratings.jsonl` | `评分.mjs` | us | one JSON per line; `score:null` ⇒ text-only review (the "buffer") |
+`scoring-state.json` | `评分.mjs` | `评分.mjs` | processed DM ids (idempotency) |
+`待追问.json` | `评分.mjs` | console | at most **one** pending follow-up, 24 h TTL |
+`判据统计.json` | console | `偏好.mjs` | verdict-tag counters |
+`降权.json` | `评分.mjs` | `偏好.mjs` | first `-1` demotes softly; second deletes |
+`prefs.json` | console / tray | both | gate params: `maxDurationMin`, `minPlay`, `banUps` |
+`console-state.json` | console / tray | both | `lastTs`, `handled[]`, heartbeat (`lastScan`,`scans`), `failStreak`, `autoSent`, `lastGiveAt` |
+`console.log` | both | human | the only trace when running headless |
+`headless-overlay.yml` | upstream plugin / `ensure_overlay_tools()` | duty round | `--patch` layer: service switches + **`BILI_MCP_TOOLS` whitelist** |
+`mcp_server.py` | `应用补丁.py` / `ensure_mcp_patched()` | duty round | must be byte-identical to `patches/mcp_server/patched.py` |
+`sent-bvids.txt` | `mcp_server` on successful DM | `mcp_server` | **only reliable "already delivered" source** |
+`replied-comments.txt` | `mcp_server` on successful comment | `mcp_server` | per-video comment dedup |
+`run-lock.json` | upstream plugin | console | `{pid,ts}`; **judge by pid, not mtime** |
+`console.lock` | console | both | `O_EXCL` mutex, 300 s TTL |
+`tray.pid` | tray | tray | single-instance marker |
+
+---
+
+## 3. Data contracts (exact formats)
+
+### 3.1 `seen.md` rows
+
+```
+| 2026-11-18 | BV1iLxw6cEPV | <title> | <up> | 挑了 |
+| 2026-11-18 | BV1iLxw6cEPV | <title>｜评论 rpid=324371032448 root=… | <up> | 评论 |
+```
+
+Parsing rule (used by `对账补记.mjs` and `patched.py`):
+
+```python
+cells = [c.strip() for c in line.split("|")][1:-1]   # leading '|' ⇒ cells[0] is '' after split
+# cells == [date, bvid, title, up, status]
+```
+
+- `cells[1]` is the BV, `cells[-1]` is the status.
+- **`跳过` ≠ delivered.** Only `挑了` and `评论` mean "the owner has seen this".
+- There is **no separate comment table.** Comments are rows with status `评论`.
+
+### 3.2 `ratings.jsonl`
+
+```json
+{"at":"2026-11-18T03:12:00.000Z","date":"2026-11-18","bvid":"BV1…","title":"…",
+ "score":11,"note":"有深度","src":"dm","msgKey":"…"}
+{"at":"…","date":"…","bvid":"BV1…","title":"…","score":null,"note":"调色真舒服",
+ "polarity":"positive","learned":false}
+```
+
+- `score:null` ⇒ text-only review (buffer). `learned` flips when consumed by `learnBuffer()`.
+- Duplicate protection: `msgKey` (in `scoring-state.json:processed`) **and**
+  `bvid|date|score` triple check.
+
+### 3.3 Message keys the console hands to `评分.mjs`
+
+`BILI_SKIP_MSG_KEYS` — comma-separated DM keys that were consumed as *follow-up answers*,
+not reviews. Without it, `3 4` gets recorded as a text review with `note:"4"`.
+
+### 3.4 `mcp_server.py` stdout protocol
+
+After ingesting, `评分.mjs` prints one machine-readable line:
+
+```
+__FEEDBACK__ {"rows":2,"scores":[…],"texts":[…],"asks":1,"added":["x"],"removed":[]}
+```
+
+The console parses it into a human receipt. If you change the payload, change
+`parse_feedback()` too.
+
+---
+
+## 4. Flows
+
+### 4.1 One DM scan (console)
+
+```
+1. acquire_lock()                      # O_EXCL, TTL 300s; skip if another run holds it
+2. fetch_msgs(20)                      # success ⇒ heartbeat (lastScan, scans+1)
+3. if no incoming messages at all ⇒ return
+4. run 对账补记.mjs                     # pure file read, idempotent
+5. run 偏好.mjs                         # renders PREFS block into duty.md
+6. if fresh messages: run 评分.mjs with BILI_SKIP_MSG_KEYS, send receipt
+7. if a pending ask exists and not asked ⇒ send it, mark asked
+8. dispatch each fresh message, in this exact priority order:
+     ① keyword command  (/kw, "加词：X" style)
+     ② answer to the pending ask (bare digits only count once it was sent)
+     ③ /command
+     ④ rating / text-only review  ⇒ record silently, do NOT reply
+     ⑤ anything else ⇒ one-shot chat round (yields if a duty round is running)
+9. persist lastTs / handled / heartbeat
+```
+
+**Ordering is semantic, not cosmetic.** A rating must never be swallowed as a chat line,
+and a keyword command must never be swallowed as a text review.
+
+### 4.2 Scheduled delivery (console owns it)
+
+The upstream plugin's windows (`noon 12:00–14:00`, `night 18:00–09:00`) are **disabled**
+in `config.json` (`noon:false, night:false`) because:
+
+- `inWindow()` returns `true` for *any* time on weekends ⇒ the first tick at 00:00 consumes
+  **both** window markers for the whole day ⇒ nothing runs during the day.
+- 18:00 delivery is 4–5 h before the owner actually watches (empirically 12–13 h and 22–23 h).
+
+Instead `maybe_auto_send()` runs inside the DM scan loop (before step 3 above):
+
+```
+AUTO_SEND_TIMES = ["11:30","21:30"]   AUTO_SEND_PER = 10   AUTO_SEND_MSGS = 4
+AUTO_SEND_GRACE_MIN = 90
+```
+
+- Fires when `now ∈ [slot, slot+90min)` and today's `autoSent[slot]` is unset.
+- Spawns a round via `spawn_round(build_give_prompt(10))` — **does not wait**.
+- `build_give_prompt()` inlines the whole charter (the round has no filesystem) and
+  emits the 4-message split plan: `[1]-[3] [4]-[6] [7]-[8] [9]-[10]`.
+
+### 4.3 One duty round
+
+```
+prompt = <inlined duty.md + task frame>      (≤ ~30k chars; Windows CLI limit is 32767)
+spawn: node <dsh>/lib/bin.js --profile bili-duty --patch <overlay> <prompt>
+env:   BILI_DUTY_HOME, PYTHONUTF8=1, PYTHONIOENCODING=utf-8
+cwd:   ~/.dsh/bili-duty
+stdout/stderr → duty.log (append)
+```
+
+Inside the round the model writes the report (`### BV…`), the seen table, the digest,
+then sends DMs. **Every outbound message passes the gates in §5.**
+
+---
+
+## 5. Gates — where safety actually lives
+
+All in `patches/mcp_server/patched.py`. Each gate returns `success:false` with a hint;
+the model is expected to fix and retry.
+
+### 5.1 Link health (BV case sensitivity)
+
+`BV1Ms411m7Pf` (东方原曲合集) and `BV1ms411m7Pf` (【兽人】I GOT YOU) are **different videos**.
+The gate compares the real title against the prose: `LCS(a,b)/min(len) ≥ 0.35`, else refuse.
+
+### 5.2 Delivery gate
+
+`excludeWords` / `bannedUPs` / duration ceiling / play floor, all from one `view` call
+(zero extra requests). Duration/play default to **0 = off**. Multi-part collections and
+courses are exempt from the duration ceiling. **Never fail-open**: unknown ⇒ block.
+
+### 5.3 Delivery dedup (DMs)
+
+`_delivered_bvids()` = `sent-bvids.txt` ∪ (seen rows `挑了`, **excluding today**) ∪
+(report `###` lines, **excluding today's report**).
+
+Why exclude today: the charter's write order is
+`report → seen → digest → DM`. If today's rows counted, the gate would see the model's own
+just-written rows and reject the entire DM ("all 5 were delivered before"). This actually
+happened on 2026-11-18.
+
+`sent-bvids.txt` is appended in `_record_sent()` **only after a successful send**, and is the
+only source that can catch a duplicate *within the same day*.
+
+### 5.4 Link completeness
+
+Every `[N]` block must contain a BV id or `bilibili.com`. `_items_missing_link()` uses a
+**list** (not a dict — a dict silently overwrites duplicate `[N]` keys).
+
+### 5.5 Numbering uniqueness
+
+`_dup_numbers()` rejects duplicate `[N]` within one message. Split-numbering must continue
+across messages (`[4]` after `[3]`), never restart.
+
+### 5.6 Comment dedup + authorship
+
+`bili_reply` refuses when `bvid ∈ _replied_bvids()` (seen rows with status `评论` ∪
+`replied-comments.txt`). Charter additionally forbids `rpid=0` (that posts a *new* comment)
+and restricts @-replies to the account owner only.
+
+---
+
+## 6. Self-healing layers
+
+Upstream plugin reinstallation silently reverts all of these to stock. `spawn_round()`
+re-checks every layer **before each round**:
+
+| Layer | Function | Symptom when broken |
+|---|---|---|
+`mcp_server.py` is the patched build | `ensure_mcp_patched()` | all of §5 disappears; DM 400s / duplicates return; `sent-bvids.txt` stops growing |
+`profiles/bili-duty/cordis.patch.yml` has `workflow-worker-thread: disabled: true` | `ensure_duty_profile()` | round dies at boot: `1 entry did not activate / pending (waiting for service: subagents)` |
+same file has `- id: settings / config.path: …/duty-settings.yaml` | (same) | round uses the user-level model route; a route that is blocked for this network ⇒ `AUTH: 403 当前网络环境不支持` |
+`headless-overlay.yml` `BILI_MCP_TOOLS` includes `bili_received_at_and_likes`, `bili_reply` | `ensure_overlay_tools()` | model literally cannot see @-mentions; it writes "tool unavailable" in the report |
+DM dedup bookkeeping | `sent-bvids.txt` | duplicates delivered (see §5.3) |
+
+**Diagnostic shortcut**: `node <dsh>/lib/bin.js --profile bili-duty --patch <overlay> "reply OK only"`
+(exposed as `_dev/_手动跑最小轮.py`). Exit 0 + `OK` means the profile loads; any stderr means
+the deployment is broken, independent of content logic.
+
+---
+
+## 7. Code map
+
+| Path | Lines | Responsibility |
+|---|---|---|
+`bili-profile/评分.mjs` | ~830 | DM parsing, keyword extraction, demotion, buffer learning, follow-ups, report block |
+`bili-profile/私信控制台.py` | ~1.6k | DM scan loop, command dispatch, chat rounds, scheduled delivery, self-healing |
+`bili-profile/托盘控制台.py` | ~1k | tkinter UI + tray icon, 15 s poller, host start/stop, button state machine |
+`bili-profile/对账补记.mjs` | ~190 | reconcile `seen.md` → `out/<date>.md`, title verification |
+`bili-profile/偏好.mjs` | ~92 | render PREFS block into `duty.md` |
+`bili-profile/更新画像.mjs` | ~263 | favourites → topic distribution vs `BASELINE.json` |
+`bili-profile/深页抽样.mjs` | ~230 | uniform page sampling → interest lifespan |
+`bili-profile/刷视频账单.mjs` | ~299 | token/cost from DSH session logs (peak/off-peak pricing) |
+`patches/mcp_server/patched.py` | ~2.4k | **the gates**; keep in sync with the two live copies |
+`patches/index_js/patched.js` | ~3.1k | report-truncation fix + `mcpWhitelist()` |
+`patches/应用补丁.py` | — | sha256-driven apply/check/revert; also emits the launcher `.vbs` |
+`patches/生成补丁集.py` | — | regenerate `patched.*`, `.patch`, `SHA256.txt` from an upstream tarball |
+
+Key constants:
+
+| Where | Constant | Value |
+|---|---|---|
+`私信控制台.py` | `DM_LIMIT` / `MAX_CHUNKS` | 480 chars / 4 chunks |
+`私信控制台.py` | `ASK_TIMEOUT_H` | 24 |
+`私信控制台.py` | `GIVE_MAX` / `GIVE_COOLDOWN_MIN` | 10 / 5 |
+`私信控制台.py` | `AUTO_SEND_TIMES` / `_PER` / `_MSGS` / `_GRACE_MIN` | `["11:30","21:30"]` / 10 / 4 / 90 |
+`评分.mjs` | `SCORE_MIN` / `SCORE_MAX` / `SUPER` / `TERRIBLE` | −1 / 11 / 11 / −1 |
+`评分.mjs` | `KW_CAP` / `LEARN_MIN` | 24 / 3 |
+
+---
+
+## 8. Invariants — do not break these
+
+1. `out/<date>.md` must keep exactly one `### BV…` line per picked video, at line start.
+   The host derives quota from it; `对账补记.mjs` repairs drift but cannot reconstruct lost text.
+2. `对账补记.mjs` **must insert before the first `## 投递`** — the host truncates everything
+   after that marker on the next round.
+3. `seen.md` row shape must stay `| date | BV | title | up | status |`.
+4. `config.json:keywords` is the only way to steer search. `KW_CAP=24`.
+5. A round must never block the console; delivery must never be synchronous.
+6. `评分.mjs` must stay idempotent (both `msgKey` and `bvid|date|score`).
+7. `mcp_server.py` live copies must be byte-identical to `patches/mcp_server/patched.py`
+   (the plugin overwrites the home copy from the package copy when they differ).
+8. `bili-duty` profile must stay minimal-privilege: no `fs`, no `tool-bash`, no `web`,
+   no `subagent` — **and** `workflow-worker-thread` must be disabled (§6).
+9. Times are **Beijing (UTC+8)** everywhere user-facing; `seen.md` dates are local dates.
+10. Nothing user-private in git (§0.9).
+
+---
+
+## 9. Recipes
+
+### Change delivery time / volume
+Edit `AUTO_SEND_TIMES`, `AUTO_SEND_PER`, `AUTO_SEND_MSGS` in `私信控制台.py`;
+update the assertion in `测控制台.py` §10; then **restart the tray** (it caches the module).
+
+### Change what gets recommended
+Two orthogonal knobs:
+- `config.json:keywords` — search entry points (persisted, re-read each round).
+- `duty.md` §"他偏好的口味" — selection criteria in prose (re-read each round, no restart).
+
+Prefer `duty.md` for taste ("technical + interesting"), `keywords` for coverage.
+
+### Add a new gate
+1. Add the helper + check in `patches/mcp_server/patched.py`.
+2. Copy to **both** live locations, or rely on `ensure_mcp_patched()`.
+3. `python bili-profile/_dev/_刷新补丁指纹.py` (or `patches/生成补丁集.py`) to refresh
+   `.patch` + `SHA256.txt`.
+4. Add assertions to `bili-profile/测去重.py` (it drives `patched.py` directly).
+5. `mcp_server.py` is re-read each round ⇒ **no host restart needed**.
+
+### Change `index.js` behaviour
+Edit `patches/index_js/patched.js` (4-space indent), `node --check`, deploy to the package,
+refresh the fingerprint, **restart the DSH host** (host loads it at boot).
+
+### Add a DM command
+`private控制台.py`: write `cmd_xxx(args)`, register in `cmds()`, add a line to `cmd_help()`
+(keep it ≤460 chars total and ≤26 display columns per line — the help is sent as a single
+DM), then add assertions to `测控制台.py`.
+
+### Restore a clobbered deployment
+```
+python patches/应用补丁.py --check        # shows applied / ready / conflict per file
+python patches/应用补丁.py                # applies where sha matches upstream base
+```
+If it reports `conflict`, the upstream changed: regenerate with `生成补丁集.py`.
+
+---
+
+## 10. Known failure modes
+
+| Symptom | Cause | Fix |
+|---|---|---|
+No DMs for days, but console log says "started round pid …" | profile missing `workflow-worker-thread: disabled` ⇒ plugin tree fails at boot | `ensure_duty_profile()`, or rebuild profile from `patches/cordis.patch.yml` |
+`dsh: AUTH: 403 {"code":403,"message":"当前网络环境不支持"}` | profile lost its `settings` pointer ⇒ falls back to a user-level model route that is blocked | restore `- id: settings / config.path` in the profile patch |
+DMs rejected with "all N were delivered before" though nothing was sent | dedup counted today's own report/seen rows | keep the "exclude today" rule (§5.3); rely on `sent-bvids.txt` |
+Duplicate videos across days | `sent-bvids.txt` not written (gate missing ⇒ plugin reinstall) | `ensure_mcp_patched()` |
+Same video commented several times | `bili_reply` had no dedup | §5.6; also check `replied-comments.txt` |
+DM items without links / duplicated `[N]` | model trimmed URLs to fit 500 chars; batch split renumbered | gates §5.4/5.5 + keep `AUTO_SEND_PER` per message ≤ 4 |
+`/help` printed the old text | the tray process caches `私信控制台.py` at import | **restart the tray** (scheduled tasks do pick up new code, but they lose the lock race) |
+Round runs but writes nothing to `out/` | round died (see boot errors) — the console's `spawn_round` swallows it into `duty.log` | check `duty.log` tail, or run the minimal round (§6) |
+Report keeps only the first round of each day | upstream `writeRoundNotesToReport()` truncation | already patched (`lastIndexOf`); keep `对账补记.mjs` running as belt-and-braces |
+
+---
+
+## 11. Testing
+
+Offline, no network, no real DMs. Total ≈ 200 assertions.
+
+```powershell
+$py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
+node bili-profile/测评分.mjs
+node bili-profile/测降权.mjs
+node bili-profile/测报告不被砍.mjs
+& $py -X utf8 bili-profile/测控制台.py     # includes scheduled-delivery + help layout
+& $py -X utf8 bili-profile/测去重.py       # drives patches/mcp_server/patched.py directly
+& $py -X utf8 bili-profile/测追问.py
+& $py -X utf8 bili-profile/测闸门.py
+& $py -X utf8 bili-profile/测托盘.py
+```
+
+Notes:
+- `测去重.py` sets `BILI_DUTY_HOME` to a temp dir **before** importing `patched.py`.
+- `测托盘.py` builds real `tk.Button`s and calls the unbound `App.sync_buttons()`;
+  it never instantiates `App` (that would start the poller and spawn rounds).
+- `测控制台.py` forces `SIMULATE` so `/give` never spawns a real round.
+
+---
+
+## 12. Environment quirks (Windows)
+
+| Quirk | Consequence | Rule |
+|---|---|---|
+**Line endings differ per file** | rewriting a CRLF file with LF produces a 1600-line diff | `托盘控制台.py` and `私信控制台.py` are **CRLF**; `.mjs`, `README.md`, `测去重.py`, `patched.py` are **LF**. When editing a CRLF file: read bytes → normalize to LF → edit → write back as CRLF. |
+**UTF-8 without BOM only** | BOM breaks `JSON.parse` and Python `ast.parse` | never use PowerShell `Set-Content -Encoding utf8` on repo files |
+**PowerShell mangles inline Python** | `python -c "…"` loses quotes, eats `\n`, breaks f-strings | write a `.py` file under `_dev/` and run it instead |
+**Console-subsystem `pythonw`** | this uv venv's `pythonw.exe` **is** a console binary ⇒ a black window appears | launch via `启动控制台.vbs` (`wscript` + `Run(cmd,0,…)`); the app also re-execs itself with `CREATE_NO_WINDOW` |
+**`os.kill(pid, 0)` kills processes on Windows** | it is `TerminateProcess` | use `OpenProcess` + `GetExitCodeProcess` |
+**Windows CLI limit 32767 chars** | a long charter in the prompt fails to spawn | `build_give_prompt()` budgets 30 000 and truncates the charter |
+**Timezone** | upstream logs UTC, users think Beijing | convert with `+08:00`; `dayKey`/`seen.md` use local dates |
+
+---
+
+## 13. Do not
+
+- Do not call `dsh plugin add` for the upstream plugins and assume it worked: it does **not**
+  update `pnpm-lock.yaml`, so the next host start prunes the package and reverts the config.
+  Prefer `pnpm add <pkg>` then append the name to `dsh.profile.bundles` manually.
+- Do not re`/give` while a round is running (`duty_busy()` guard exists for this).
+- Do not widen the duty profile to "make things work".
+- Do not add a second pending follow-up question.
+- Do not let the model decide dedup or link completeness — enforce in code.
+- Do not commit `_dev/`, `local.json`, `duty.md`, `persona.md`, `画像*.md`, `*.vbs`, or
+  session exports (`dsh-session-*.zip`).
+
+---
+
+## 14. Ownership
+
+- Upstream: `dsh-bili-scroll` and `dsh-video-storyboard` (separate repos, MIT).
+- This repo: the operational layer + the two patches, MIT.
+- `duty.md`, `persona.md`, `config.json` and everything in `~/.dsh/bili-duty/` belong to the
+  account owner and are expected to be hand-edited.

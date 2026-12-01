@@ -58,7 +58,8 @@
 |---|---|
 `bili-profile/` | 我们的全部脚本（JS + Python），**零网络依赖的自测也在这里** |
 `patches/` | 对上游两个插件的补丁 + 值班轮的最小权限 profile |
-`README.md` | 本文 |
+`AGENTS.md` | **给 AI agent 的工程文档**（英文）：系统图 / 数据契约 / 五道闸 / 四层自愈 / 不变量 / 改动配方 / 已知故障 → 想重构先读它 |
+`README.md` | 本文（给人看的） |
 
 `dsh-bili-scroll/`、`dsh-video-storyboard/` **不在本仓库**（各自独立，本仓库不含这两个目录；
 本地可以放一份用于对照补丁）。
