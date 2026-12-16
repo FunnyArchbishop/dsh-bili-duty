@@ -180,6 +180,16 @@ else:
             "ensure_overlay_tools() 会自动补，或 /mute 之类改一次 config 触发")
     else:
         add("OK", "overlay 工具白名单", "该有的都在")
+    # ⭐ 2026-12-16：插件会用它自带的 96 行版本覆盖 profile，把
+    #    `workflow-worker-thread: disabled` 一起抹掉 ⇒ 之后每一轮都挂在
+    #    `plugin tree failed to load: … pending (waiting for service: subagents)`。
+    #    overlay 是最后叠加的一层、插件不重写它 ⇒ 这条必须在 overlay 里也有一份。
+    if "workflow-worker-thread" in ot:
+        add("OK", "overlay 关掉 workflow-worker-thread", "在")
+    else:
+        add("FAIL", "overlay 关掉 workflow-worker-thread",
+            "缺 ⇒ 插件一重写 profile，之后每一轮都会挂在 plugin tree failed to load",
+            "ensure_overlay_tools() 会自动补，或手动加 - id: workflow-worker-thread / disabled: true")
 
 try:
     cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
@@ -199,23 +209,25 @@ LEDGER = DUTY / "delivered.jsonl"
 if not LEDGER.exists():
     add("WARN", "delivered.jsonl", "还不存在（装这批改动之后还没发过私信）", "发一次私信就会自己建")
 else:
-    bad_lines, rows = 0, []
+    # ⚠️ 变量名别叫 `rows` —— 上面那个是全局的「体检结果」列表，
+    #    撞名会把 JSON 对象塞进去，汇总时 unpack 直接炸（2026-12-16 踩过）。
+    bad_lines, ledger_rows = 0, []
     for ln in LEDGER.read_text(encoding="utf-8", errors="replace").splitlines():
         s = ln.strip()
         if not s:
             continue
         try:
-            rows.append(json.loads(s))
+            ledger_rows.append(json.loads(s))
         except Exception:
             bad_lines += 1
-    bvs = [str(r.get("bv")) for r in rows]
+    bvs = [str(r.get("bv")) for r in ledger_rows]
     dup = len(bvs) - len(set(bvs))
     if bad_lines:
         add("FAIL", "delivered.jsonl", f"{bad_lines} 行解析不了", "修掉坏行（其余行仍可用）")
     elif dup:
         add("FAIL", "delivered.jsonl", f"{dup} 个 BV 重复入账（BV 应是主键）", "去重后再用；否则归属会打架")
     else:
-        add("OK", "delivered.jsonl", f"{len(rows)} 条，BV 无重复")
+        add("OK", "delivered.jsonl", f"{len(ledger_rows)} 条，BV 无重复")
 
 # ── 汇总 ───────────────────────────────────────────────────────────────
 ICON = {"OK": "  ok ", "WARN": " warn", "FAIL": " FAIL"}

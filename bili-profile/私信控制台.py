@@ -634,6 +634,22 @@ def ensure_overlay_tools() -> None:
     """
     import re as _re
     try:
+        # ⭐⭐ 2026-12-16 实测：插件启动时会用它自带的 96 行版本覆盖
+        #    profiles/bili-duty/cordis.patch.yml，把 `workflow-worker-thread: disabled`
+        #    一起抹掉 ⇒ 之后每一轮都在插件树加载阶段挂掉：
+        #        dsh: plugin tree failed to load: @deepseek-ai/dsh-workflow-worker-thread:
+        #             pending (waiting for service: subagents)
+        #    只靠「起轮前补 profile」盖不过它（插件是在**它自己启动时**重写的），
+        #    所以在 overlay 这一层再关一次 —— `--patch` 是最后叠加的，插件不重写它。
+        if OVERLAY.exists():
+            _ot = OVERLAY.read_text(encoding="utf-8")
+            if "workflow-worker-thread" not in _ot:
+                _ot = _ot.rstrip("\n") + (
+                    "\n# 插件会重写 profile 把这条抹掉 ⇒ 在 overlay 再关一次\n"
+                    "- id: workflow-worker-thread\n  disabled: true\n")
+                OVERLAY.write_text(_ot, encoding="utf-8")
+                append_log("overlay 补上 workflow-worker-thread: disabled: true")
+
         cfg = read_json(CFG, {}) or {}
         need = []
         if cfg.get("replyToComments"):
@@ -910,6 +926,17 @@ def slot_receipts(slot: str, rows: list) -> list:
     return got
 
 
+def _queue_alert(st: dict, text: str) -> None:
+    """把一条「要私信告诉他」的告警排进 state，由 run() 真正发出去。
+
+    为什么不在这里直接发：这个函数是同步的，而 send_dm 是协程；
+    更重要的是**要把「决定放弃」和「发消息」分开** —— 发不出去也不该影响记账。
+    """
+    al = list(st.get("alerts") or [])
+    al.append({"at": now_bj().isoformat(timespec="seconds"), "text": text})
+    st["alerts"] = al[-20:]
+
+
 def maybe_auto_send(dry: bool) -> str:
     """到点就起一轮值班；**看到投递回执才算送达**。
 
@@ -958,8 +985,12 @@ def maybe_auto_send(dry: bool) -> str:
         tries_all[today] = day
         st["autoTries"] = tries_all
         if have:
+            _queue_alert(st, f"{slot} 起了 {n} 轮，只送出 {have}/{AUTO_SEND_PER} 条，今天不补了")
             write_json(STATE, st)
             return _confirm(f"自动投递 {slot}：起了 {n} 轮，只送出 {have}/{AUTO_SEND_PER} 条，不再补")
+        # ⭐ 这条告警是重点：以前放弃是**完全静默**的，2026-12-05~12-16 停了十几天没人发现。
+        _queue_alert(st, f"{slot} 起了 {n} 轮，一条都没送出去，今天放弃。"
+                         "多半是值班轮自己起不来（看 duty.log 的 AUTH 403 / plugin tree）")
         write_json(STATE, st)
         append_log(f"自动投递 {slot}：起了 {n} 轮都没有投递回执，今天放弃（看 duty.log）")
         return f"（{slot} 起了 {n} 轮都没有投递回执，今天放弃 —— 看 duty.log）"
@@ -1644,6 +1675,23 @@ async def run(dry: bool, simulate: str | None) -> None:
             print("[自动投递] " + note)
     except Exception as e:
         append_log(f"自动投递出错：{e}")
+
+    # ⭐⭐ 2026-12-16：投递放弃的告警**必须发出去**。
+    #    私信走的是 B站 HTTP 接口，不依赖模型 ⇒ 哪怕值班轮整体挂了，这条也送得到。
+    #    以前放弃是纯静默的，结果停了十几天没人知道。
+    try:
+        _st_al = read_json(STATE, {}) or {}
+        _alerts = list(_st_al.get("alerts") or [])
+        if _alerts and not dry:
+            for _a in _alerts:
+                for _p in chunk(f"【刷B站】{_a.get('text') or ''}"):
+                    await send_dm(_p)
+                    await asyncio.sleep(1.0)
+            _st_al["alerts"] = []
+            write_json(STATE, _st_al)
+            append_log(f"已发投递告警 {len(_alerts)} 条")
+    except Exception as e:
+        append_log(f"投递告警发不出去：{e}")
 
     incoming = [m for m in msgs if not m["from_me"]]
     if not incoming:

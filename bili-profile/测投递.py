@@ -193,6 +193,13 @@ eq("⛔ 放弃也**不算**送达", state().get("autoSent") or {}, {})
 log = (tmp / "console.log").read_text(encoding="utf-8") if (tmp / "console.log").exists() else ""
 truthy("日志里留了痕", "都没有投递回执" in log)
 
+# ⭐ 2026-12-16：放弃必须**发得出去**才算告警。以前是纯静默的，
+#    结果 12-05~12-16 十几天一轮没跑成，没人发现。
+alerts = state().get("alerts") or []
+eq("排了一条告警", len(alerts), 1)
+truthy("告警说清是一条都没送出去", "一条都没送出去" in (alerts[0].get("text") or ""))
+truthy("告警带时间戳", bool(alerts[0].get("at")))
+
 print("\n=== 8. 部分送达但用尽次数 ⇒ 记下实际条数再收尾 ===")
 reset()
 write_receipts(2)
@@ -202,6 +209,8 @@ for i in range(m.AUTO_SEND_MAX_TRIES):
 note = m.maybe_auto_send(False)
 truthy("说清只送出 2 条", "2/10" in note or "只送出 2" in note)
 eq("这时才记成已送达（不再补）", state()["autoSent"]["2026-12-01"], ["11:30"])
+_pa = state().get("alerts") or []
+truthy("部分送达也告警", any("只送出" in (a.get("text") or "") for a in _pa))
 
 print("\n=== 9. 没到点 / 已过窗口 ⇒ 完全不动 ===")
 reset(now=(2026, 12, 1, 9, 0))

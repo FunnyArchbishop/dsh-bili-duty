@@ -12,6 +12,12 @@
 # 下面用「第三方 OpenAI 兼容网关」举例 —— 换成本地/官方路由把 provider 改名即可。
 
 agent-default-model:
+  # ⚠️⚠️ 这里钉的模型**会随 key 权限变化而失效**，而且失效时是静默的：
+  #      值班轮每一轮都挂在
+  #        dsh: AUTH: 403: {"type":"team_model_access_denied", ...}
+  #      日报不写、私信不发，一停就是十几天（2026-12-16 实测，见 AGENTS.md §10）。
+  #      换模型前先问网关：curl -H "Authorization: Bearer $KEY" <baseURL>/models
+  #      要「看画面」就得选 input 里有 image 的那个。
   provider: tsinghua-api
   model: DeepSeek-V4-Flash-Vision-Exp
   reasoningEffort: high

@@ -262,6 +262,12 @@ receipts = delivered.jsonl rows whose `at` falls in [slot, slot + 90 min) today
 `spawn_round()` also takes `round-spawn.lock` (120 s) so a manual `/give` and the scheduler
 cannot both start a round during the window before the plugin writes `run-lock.json`.
 
+**Giving up is loud** (added 2026-12-16). `maybe_auto_send()` queues a message in
+`console-state.json:alerts[]`; the scan loop drains it and **sends a DM**. Deliberately not a
+log line: the DM path is plain Bilibili HTTP and keeps working when the model route is dead —
+which is exactly the situation that went unnoticed for 11 days. At most 20 alerts are kept, and
+the queue is only cleared after a successful send.
+
 - `build_give_prompt()` inlines the whole charter (the round has no filesystem) and
   emits the 4-message split plan: `[1]-[3] [4]-[6] [7]-[8] [9]-[10]`.
 
@@ -400,7 +406,19 @@ re-checks every layer **before each round**:
 `profiles/bili-duty/cordis.patch.yml` has `workflow-worker-thread: disabled: true` | `ensure_duty_profile()` | round dies at boot: `1 entry did not activate / pending (waiting for service: subagents)` |
 same file has `- id: settings / config.path: …/duty-settings.yaml` | `ensure_duty_profile()` (2nd check, added 2026-12-01) | **silent**: rounds still run and DMs still arrive, but the round reads the *main session's* settings ⇒ `agent-default-model` falls back to a route without vision ⇒ `bili_cover` / `bili_frames` skip images with `model_no_image`. Also `AUTH: 403 当前网络环境不支持` if the fallback route is blocked |
 `headless-overlay.yml` `BILI_MCP_TOOLS` includes `bili_received_at_and_likes`, `bili_reply` | `ensure_overlay_tools()` | model literally cannot see @-mentions; it writes "tool unavailable" in the report |
+`headless-overlay.yml` has `- id: workflow-worker-thread / disabled: true` | `ensure_overlay_tools()` (added 2026-12-16) | **silent, then fatal**: the plugin rewrites the *profile* with a stock 96-line copy on its own startup, dropping the entry ⇒ every round dies at `plugin tree failed to load: … pending (waiting for service: subagents)`. The overlay is applied last and the plugin never rewrites it, so the disable must live in **both** places |
 DM dedup bookkeeping | `sent-bvids.txt` | duplicates delivered (see §5.3) |
+
+**Two silent killers, both observed in production** (2026-12-05 → 12-16, ~11 days with zero
+delivery and no complaint from the system):
+
+1. The profile entry above was rewritten away by the plugin ⇒ every round failed at boot.
+2. `duty-settings.yaml` pinned a model the API key had lost access to
+   (`type: team_model_access_denied`) ⇒ every round that *did* boot died at the model call.
+
+Both are now covered: the overlay carries the disable, and a give-up **sends a DM** (§4.2).
+The DM path is plain Bilibili HTTP, so it still works while the model route is dead — that is
+the whole point of alerting this way instead of logging.
 
 All four layers run `spawn_round()` → `ensure_*()` before every round, but they only fix what
 they are told to fix. **To ask "what state is this machine actually in?", run the preflight:**
@@ -410,11 +428,12 @@ they are told to fix. **To ask "what state is this machine actually in?", run th
 & $py -X utf8 bili-profile/自检.py --fix    # also re-copy the three mcp_server.py copies
 ```
 
-It checks 11 things in one pass (patch-set fingerprints, all three live `mcp_server.py` copies,
-the installed `index.js`, both profile entries, the overlay whitelist, `config.json:dmUid`,
-and `delivered.jsonl` integrity) and exits non-zero on any FAIL. It exists because the
-individual self-healing functions are *reactive and silent*: on 2026-12-01 an audit found
-three simultaneous drifts that no error message had ever mentioned.
+It checks 12 things in one pass (patch-set fingerprints, all three live `mcp_server.py` copies,
+the installed `index.js`, both profile entries, the overlay whitelist **and** the overlay's
+`workflow-worker-thread` disable, `config.json:dmUid`, and `delivered.jsonl` integrity) and
+exits non-zero on any FAIL. It exists because the individual self-healing functions are
+*reactive and silent*: on 2026-12-01 an audit found three simultaneous drifts that no error
+message had ever mentioned.
 
 **Diagnostic shortcut**: `node <dsh>/lib/bin.js --profile bili-duty --patch <overlay> "reply OK only"`
 (exposed as `_dev/_手动跑最小轮.py`). Exit 0 + `OK` means the profile loads; any stderr means
@@ -435,7 +454,8 @@ the deployment is broken, independent of content logic.
 `bili-profile/深页抽样.mjs` | ~230 | uniform page sampling → interest lifespan |
 `bili-profile/刷视频账单.mjs` | ~299 | token/cost from DSH session logs (peak/off-peak pricing) |
 `bili-profile/选片对比.mjs` | ~140 | **the ruler for ranking changes**: ratings / unique videos / cost per video (§9) |
-`bili-profile/自检.py` | ~230 | **deployment preflight** — 11 checks; `--fix` re-copies `mcp_server.py` |
+`bili-profile/自检.py` | ~230 | **deployment preflight** — 12 checks; `--fix` re-copies `mcp_server.py` |
+`bili-profile/自启动.py` | ~200 | **logon autostart** for the tray: `--status` / `--install` / `--uninstall` (§9) |
 `patches/mcp_server/patched.py` | ~2.6k | **the gates**; keep in sync with the three live copies |
 `patches/index_js/patched.js` | ~3.1k | report-truncation fix + `mcpWhitelist()` |
 `patches/应用补丁.py` | — | sha256-driven apply/check/revert; also emits the launcher `.vbs` |
@@ -512,10 +532,27 @@ so in its output; do not mix the two.
 
 ### Check the deployment
 ```powershell
-& $py -X utf8 bili-profile/自检.py          # 11 checks, exits non-zero on FAIL
+& $py -X utf8 bili-profile/自检.py          # 12 checks, exits non-zero on FAIL
 & $py -X utf8 bili-profile/自检.py --fix    # + re-copy the mcp_server.py copies
 ```
 Run it after any `dsh plugin` operation, before blaming content logic for missing DMs.
+
+### Autostart after logon
+Only the **tray** needs this. The DM scan (`DSH-BiliScoring` → `console-launch.vbs`) is a
+repeating trigger and Windows re-arms it by itself across reboots.
+
+```powershell
+& $py -X utf8 bili-profile/自启动.py --status     # task? shortcut? tray alive?
+& $py -X utf8 bili-profile/自启动.py --install    # logon + 30 s delay (--delay N to change)
+& $py -X utf8 bili-profile/自启动.py --uninstall
+```
+
+It tries a scheduled task `DSH-BiliTray` first and falls back to a Startup-folder shortcut
+(`刷B站控制台.lnk`) when `schtasks` is refused — creating an ONLOGON task needs elevation on
+some machines, and the fallback needs none. Both point at `启动控制台.vbs`, never at python
+(§12: this venv's `pythonw.exe` is a console binary and would flash a black window).
+
+⚠️ `schtasks /delay` takes **`mmmm:ss`**, not `hh:mm:ss` — `0000:30` is 30 seconds.
 
 ### Change `index.js` behaviour
 Edit `patches/index_js/patched.js` (4-space indent), `node --check`, deploy to the package,
@@ -554,12 +591,15 @@ The tracked `.patch` no longer reproduces the shipped file | `patched.py` was ed
 A scheduled slot produced no DM, and the console log shows "已起一轮" but nothing else | before 2026-12-01 the slot was marked delivered at spawn time, so this was silent and permanent for the day | check `console.log` for "没有投递回执 / 只送出 k/10"; with receipts in place the next tick retries up to `AUTO_SEND_MAX_TRIES`. If it keeps failing, the round itself is broken — run the minimal round (§6) |
 A slot was retried 3 times and gave up | every spawned round died before delivering anything (403 / plugin tree / network) | `duty.log` tail; the give-up is logged once and the slot stays **un**confirmed, so `/status` still reports the truth |
 `选片对比.mjs` prints "账单拿不到" | `刷视频账单.mjs` timed out or its JSON failed | re-run; it now prints the concrete reason instead of silently skipping |
+Rounds fail at boot with `plugin tree failed to load: … pending (waiting for service: subagents)` **right after** the DSH host or tray was (re)started | the plugin rewrote `profiles/bili-duty/cordis.patch.yml` with its stock 96-line copy, dropping both self-heal entries | nothing to do by hand now — the overlay carries the disable and `ensure_overlay_tools()` re-adds it; if it persists, `自检.py` will name the missing piece |
+Every round dies at the model call with `type: team_model_access_denied` | `duty-settings.yaml` pins a model the API key no longer has (`/v1/models` is the source of truth) | edit `agent-default-model` in `duty-settings.yaml`; pick a model that declares `input: [text, image]` or the "look at the picture" tools degrade silently |
+Tray does not come back after a reboot | no autostart entry (only the DM-scan task self-re-arms) | `& $py -X utf8 bili-profile/自启动.py --install`; check with `--status` |
 
 ---
 
 ## 11. Testing
 
-Offline, no network, no real DMs. Total ≈ 325 assertions.
+Offline, no network, no real DMs. Total ≈ 329 assertions.
 
 ```powershell
 $py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
