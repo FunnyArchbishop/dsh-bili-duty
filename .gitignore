@@ -41,3 +41,4 @@ node_modules/
 uv-python/
 __pycache__/
 bili-profile/启动控制台.vbs
+bili-profile/控制台守护.vbs

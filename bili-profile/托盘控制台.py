@@ -299,6 +299,14 @@ class Poller(threading.Thread):
 
     def scan_once(self):
         try:
+            # ⭐ 2026-12-16：后台守护进程在跑就别重复扫 —— 它每 15 秒一拍地扫。
+            #    守护进程没了，这里会自动接管（托盘还活着的时候不至于没人扫）。
+            try:
+                if core.daemon_alive():
+                    self.last_error = ""
+                    return
+            except Exception:
+                pass
             if not core.acquire_lock():
                 self.last_error = "上一轮还在跑，跳过"
                 return

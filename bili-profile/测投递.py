@@ -234,5 +234,29 @@ m.DELIVERED.write_text("不是 JSON\n" + json.dumps({
 eq("坏行跳过，好行照读", len(m.read_delivered()), 1)
 eq("好行照常命中窗口", len(m.slot_receipts("11:30", m.read_delivered())), 1)
 
+print("\n=== 12. 常驻守护进程的 pid 判定（看门狗靠它）===")
+# 2026-12-17：`--daemon` 常驻后台每 15 秒扫一次；它活着时计划任务和托盘都要让位。
+# 这几个断言钉的就是「怎么算活着」——判错的后果是**没人扫**或者**两个一起扫**。
+PIDFILE = m.CONSOLE_PID
+PIDFILE.unlink(missing_ok=True)
+eq("没有 pid 文件 ⇒ 不在跑", m.daemon_alive(), False)
+eq("也读不到 pid", m.daemon_pid(), 0)
+
+# 自己的 pid 不算「另一个守护进程」（否则自己一启动就把自己当成别人的）
+PIDFILE.write_text(str(os.getpid()), encoding="utf-8")
+eq("pid 是自己 ⇒ 不算在跑", m.daemon_alive(), False)
+
+# 一个肯定不存在的 pid
+PIDFILE.write_text("999999", encoding="utf-8")
+eq("pid 已死 ⇒ 不在跑", m.daemon_alive(), False)
+
+PIDFILE.write_text("不是数字", encoding="utf-8")
+eq("坏内容 ⇒ 不在跑（不炸）", m.daemon_alive(), False)
+eq("坏内容读成 0", m.daemon_pid(), 0)
+
+PIDFILE.unlink(missing_ok=True)
+eq("mark/unmark 自洽", (m.mark_daemon(), m.daemon_pid() == os.getpid(), m.unmark_daemon(),
+                      PIDFILE.exists()), (None, True, None, False))
+
 print(f"\n通过 {ok} · 失败 {fail}")
 sys.exit(1 if fail else 0)

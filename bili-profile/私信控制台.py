@@ -1879,7 +1879,104 @@ async def run(dry: bool, simulate: str | None) -> None:
     release_work_lock()
 
 
+# ══════════════════════════════════════════════════════════════════════════
+#  常驻后台守护进程（--daemon）—— 2026-12-16
+# ══════════════════════════════════════════════════════════════════════════
+# 以前扫描靠两处各扫各的：托盘 Poller 每 15 秒在**进程内**调一次（托盘一关就没了），
+# 计划任务 DSH-BiliScoring 每分钟起一个**新进程**扫一次。
+# 现在 `--daemon` 常驻，每 CONSOLE_DAEMON_SEC 秒扫一次，跟托盘在不在无关。
+CONSOLE_DAEMON_SEC = 15
+CONSOLE_PID = DUTY / "console-daemon.pid"
+
+
+def _pid_alive(pid: int) -> bool:
+    """Windows 上判断进程活着。
+    ⚠️ 别用 os.kill(pid, 0) —— 在 Windows 上它是 TerminateProcess，会把进程**杀掉**。"""
+    if pid <= 0:
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, int(pid))       # PROCESS_QUERY_LIMITED
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == 259                        # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def daemon_pid() -> int:
+    """读守护进程记下的 pid（**裸 pid 字符串**，和 tray.pid 一个风格，别按 JSON 解析）。"""
+    try:
+        return int(CONSOLE_PID.read_text(encoding="utf-8").strip())
+    except Exception:
+        return 0
+
+
+def daemon_alive() -> bool:
+    p = daemon_pid()
+    return bool(p) and p != os.getpid() and _pid_alive(p)
+
+
+def mark_daemon() -> None:
+    try:
+        CONSOLE_PID.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def unmark_daemon() -> None:
+    try:
+        if CONSOLE_PID.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            CONSOLE_PID.unlink()
+    except Exception:
+        pass
+
+
+def run_daemon() -> None:
+    """常驻：每 CONSOLE_DAEMON_SEC 秒扫一次；单轮炸了也不退出。"""
+    if daemon_alive():
+        print("已经有一个守护进程在跑，这次直接退出。")
+        append_log("守护进程：已经有一个在跑，本次退出")
+        return
+    mark_daemon()
+    append_log(f"守护进程启动 pid={os.getpid()}（每 {CONSOLE_DAEMON_SEC} 秒扫一次）")
+    print(f"守护进程启动 pid={os.getpid()}（每 {CONSOLE_DAEMON_SEC} 秒扫一次）")
+    import time as _t
+    try:
+        while True:
+            try:
+                if acquire_lock():
+                    try:
+                        asyncio.run(run(False, None))
+                    finally:
+                        release_lock()
+                # 拿不到锁 = 托盘或计划任务正在扫，等下一拍就行
+            except KeyboardInterrupt:
+                raise
+            except BaseException as e:        # 单轮出错不能把守护进程带走
+                import traceback as _tb
+                append_log("守护进程本轮出错（下一拍重试）："
+                           + f"{type(e).__name__}: {e}｜"
+                           + _tb.format_exc(limit=3).replace("\n", " ")[:300])
+            for _ in range(CONSOLE_DAEMON_SEC * 2):
+                _t.sleep(0.5)
+    except KeyboardInterrupt:
+        append_log("守护进程收到中断，退出")
+    finally:
+        unmark_daemon()
+
+
 def main() -> None:
+    if "--daemon" in sys.argv:
+        run_daemon()
+        return
     dry = "--dry" in sys.argv
     sim = None
     if "--simulate" in sys.argv:
@@ -1909,6 +2006,11 @@ def main() -> None:
             asyncio.run(send_dm(p))
             print("已发送：", p[:40].replace("\n", " "))
             append_log(f"--send {p[:60]}")
+        return
+    # ⭐ 2026-12-16：**看门狗**。守护进程活着 ⇒ 这一跳什么都不做（它每 15 秒扫一次）。
+    #    所以计划任务 DSH-BiliScoring 不用改也会自动退化成看门狗；
+    #    守护进程一死，这里立刻回到「一分钟一跳」的老行为，不会留空档。
+    if not dry and sim is None and daemon_alive():
         return
     # 计划任务里 stdout 是丢掉的 ⇒ 扫描失败必须自己留痕，否则风控/接口变了都发现不了
     if not acquire_lock():

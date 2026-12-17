@@ -66,7 +66,8 @@ starts/stops the DSH host, and heals the deployment (§6).
 
 Two independent clocks matter:
 
-- **DM ingestion**: every 15 s (tray alive) / 60 s (scheduled task only).
+- **DM ingestion**: every 15 s — driven by the resident daemon
+  (`私信控制台.py --daemon`), with the tray poller and the 60 s task as fallbacks (§4.1).
 - **Content delivery**: 11:30 and 21:30 Beijing time (§4.2).
 
 ---
@@ -101,7 +102,8 @@ Everything stateful lives here. `DUTY` is resolved as
 `console.lock` | console | both | polling mutex, 300 s TTL — **only** covers fetch + decide (§4.1) |
 `work.lock` | console | both | slow-work mutex, 1800 s TTL — reconcile/prefs/scoring/chat (§4.1) |
 `round-spawn.lock` | console | both | spawn mutex, 120 s TTL — closes the gap before `run-lock.json` appears (§4.2) |
-`tray.pid` | tray | tray | single-instance marker |
+`tray.pid` | tray | tray | single-instance marker (bare pid string, **not** JSON) |
+`console-daemon.pid` | console `--daemon` | console / tray | same idea for the scan daemon (§4.1) |
 
 ---
 
@@ -221,6 +223,21 @@ slow work so a crash mid-way cannot cause double handling.
 
 **Ordering is semantic, not cosmetic.** A rating must never be swallowed as a chat line,
 and a keyword command must never be swallowed as a text review.
+
+**Who actually runs the scan** (2026-12-17). Three callers exist and they used to all scan:
+
+| Caller | Cadence | Note |
+|---|---|---|
+`私信控制台.py --daemon` | every `CONSOLE_DAEMON_SEC` = 15 s | **resident background process**, independent of the tray. Writes `console-daemon.pid`. Single instance. |
+tray `Poller.scan_once()` | 15 s, in-process | **skips** when `daemon_alive()` — it is the fallback |
+`DSH-BiliScoring` task → `console-launch.vbs` | every 60 s, fresh process | **skips** when `daemon_alive()` — it degrades to a watchdog |
+
+The daemon loop is `acquire_lock → asyncio.run(run()) → release_lock`, then sleep. A failed
+round is logged and retried on the next beat — it must never take the daemon down. When the
+daemon dies, both other callers immediately resume their old behaviour, so there is no gap.
+
+Before this, scanning was only as continuous as the tray was alive: close the tray and the
+cadence fell back to one fresh process per minute (each paying the import + lock cost).
 
 ### 4.2 Scheduled delivery (console owns it)
 
@@ -455,7 +472,7 @@ the deployment is broken, independent of content logic.
 `bili-profile/刷视频账单.mjs` | ~299 | token/cost from DSH session logs (peak/off-peak pricing) |
 `bili-profile/选片对比.mjs` | ~140 | **the ruler for ranking changes**: ratings / unique videos / cost per video (§9) |
 `bili-profile/自检.py` | ~230 | **deployment preflight** — 12 checks; `--fix` re-copies `mcp_server.py` |
-`bili-profile/自启动.py` | ~200 | **logon autostart** for the tray: `--status` / `--install` / `--uninstall` (§9) |
+`bili-profile/自启动.py` | ~290 | **logon autostart** for tray **and** scan daemon: `--status` / `--install` / `--start` / `--stop` / `--uninstall` (§9) |
 `patches/mcp_server/patched.py` | ~2.6k | **the gates**; keep in sync with the three live copies |
 `patches/index_js/patched.js` | ~3.1k | report-truncation fix + `mcpWhitelist()` |
 `patches/应用补丁.py` | — | sha256-driven apply/check/revert; also emits the launcher `.vbs` |
@@ -538,21 +555,29 @@ so in its output; do not mix the two.
 Run it after any `dsh plugin` operation, before blaming content logic for missing DMs.
 
 ### Autostart after logon
-Only the **tray** needs this. The DM scan (`DSH-BiliScoring` → `console-launch.vbs`) is a
-repeating trigger and Windows re-arms it by itself across reboots.
+Two things start at logon now (§4.1 explains why the daemon exists):
 
 ```powershell
-& $py -X utf8 bili-profile/自启动.py --status     # task? shortcut? tray alive?
-& $py -X utf8 bili-profile/自启动.py --install    # logon + 30 s delay (--delay N to change)
+& $py -X utf8 bili-profile/自启动.py --status     # both items: installed? running?
+& $py -X utf8 bili-profile/自启动.py --install    # install both
+& $py -X utf8 bili-profile/自启动.py --start      # start both NOW (no reboot needed)
+& $py -X utf8 bili-profile/自启动.py --stop       # stop the daemon (tray: use its menu)
 & $py -X utf8 bili-profile/自启动.py --uninstall
 ```
 
-It tries a scheduled task `DSH-BiliTray` first and falls back to a Startup-folder shortcut
-(`刷B站控制台.lnk`) when `schtasks` is refused — creating an ONLOGON task needs elevation on
-some machines, and the fallback needs none. Both point at `启动控制台.vbs`, never at python
-(§12: this venv's `pythonw.exe` is a console binary and would flash a black window).
+| item | what it is | launcher | pid file |
+|---|---|---|---|
+`tray` | 托盘控制台 — status window, host start/stop | `启动控制台.vbs` | `tray.pid` |
+`daemon` | `私信控制台.py --daemon` — resident 15 s scan | `控制台守护.vbs` | `console-daemon.pid` |
+
+Each item first tries a scheduled task (`DSH-BiliTray` / `DSH-BiliConsole`, ONLOGON + 30 s
+delay) and falls back to a Startup-folder shortcut (`刷B站控制台.lnk` / `刷B站扫描守护.lnk`)
+when `schtasks` is refused — creating an ONLOGON task needs elevation on some machines, the
+shortcut needs none. Both launchers are `wscript` `.vbs` (UTF-16 LE + BOM), never a bare
+python (§12: this venv's `pythonw.exe` is a console binary and would flash a black window).
 
 ⚠️ `schtasks /delay` takes **`mmmm:ss`**, not `hh:mm:ss` — `0000:30` is 30 seconds.
+⚠️ `tray.pid` / `console-daemon.pid` hold a **bare pid string**, not JSON.
 
 ### Change `index.js` behaviour
 Edit `patches/index_js/patched.js` (4-space indent), `node --check`, deploy to the package,
