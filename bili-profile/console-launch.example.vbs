@@ -3,6 +3,8 @@
 ' 弹不弹窗口跟文件名没关系。用 WshShell.Run 的窗口样式 0 才对任何控制台程序都有效。
 ' 0 = 窗口隐藏；True = 等它跑完（这样计划任务的历史里能看到耗时）
 Option Explicit
+' 使用者的硬要求：任何时候都不要弹出窗口 —— wscript 出错会弹模态对话框，这里一律吞掉。
+On Error Resume Next
 Dim sh, cmd, i, extra
 Set sh = CreateObject("WScript.Shell")
 cmd = """<换成你的 python.exe>""" & " " & """<换成 私信控制台.py 的路径>"""

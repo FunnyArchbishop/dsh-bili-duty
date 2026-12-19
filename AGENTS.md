@@ -34,6 +34,14 @@ consumed by the upstream plugin; changing a format silently breaks it.
 9. **Never commit** credentials, `local.json`, `persona.md`, `画像*.md`, `duty.md`,
    `*.vbs` with absolute paths, session exports, or anything under `_dev/`.
 10. **Run the tests before and after any change** (§11). They are offline and take ~15 s.
+11. **Never pop a console window — under any circumstance** (owner's hard rule, 2026-12-17).
+    Every `subprocess.run/Popen` / `asyncio.create_subprocess_*` in a resident script must pass
+    `creationflags=CREATE_NO_WINDOW` (or `DETACHED_PROCESS | CREATE_NO_WINDOW`).
+    `os.system` / `os.popen` are banned outright — there is no way to hide them.
+    Every launcher `.vbs` needs `On Error Resume Next` (wscript raises a **modal dialog** on
+    error) and `sh.Run …, 0, …` (window style 0 = hidden).
+    The one exemption is the tray's explicit "打开命令行窗口" button — a console *is* the point
+    there, and the owner clicked it. `bili-profile/测无窗口.py` enforces all of this statically.
 
 ---
 
@@ -624,7 +632,7 @@ Tray does not come back after a reboot | no autostart entry (only the DM-scan ta
 
 ## 11. Testing
 
-Offline, no network, no real DMs. Total ≈ 329 assertions.
+Offline, no network, no real DMs. Total ≈ 348 assertions.
 
 ```powershell
 $py = "$env:USERPROFILE\.dsh\bili-duty\.venv\Scripts\python.exe"
@@ -638,6 +646,7 @@ node bili-profile/测报告不被砍.mjs          # ⚠️ reads the INSTALLED i
 & $py -X utf8 bili-profile/测追问.py
 & $py -X utf8 bili-profile/测闸门.py
 & $py -X utf8 bili-profile/测出站闸.py     # recipient / authorship / metadata / ledger / cache
+& $py -X utf8 bili-profile/测无窗口.py     # 静态：不许有会弹控制台的子进程 / vbs 必须隐藏
 & $py -X utf8 bili-profile/测托盘.py
 ```
 
@@ -674,6 +683,8 @@ Notes:
 **UTF-8 without BOM only** | BOM breaks `JSON.parse` and Python `ast.parse` | never use PowerShell `Set-Content -Encoding utf8` on repo files |
 **PowerShell mangles inline Python** | `python -c "…"` loses quotes, eats `\n`, breaks f-strings | write a `.py` file under `_dev/` and run it instead |
 **Console-subsystem `pythonw`** | this uv venv's `pythonw.exe` **is** a console binary ⇒ a black window appears | launch via `启动控制台.vbs` (`wscript` + `Run(cmd,0,…)`); the app also re-execs itself with `CREATE_NO_WINDOW` |
+**A console-less parent makes children pop a window** | once the parent has no console (pythonw / CREATE_NO_WINDOW), **any** console-subsystem child gets a fresh black window unless you say otherwise | every spawn passes `creationflags=CREATE_NO_WINDOW`; `os.system`/`os.popen` are banned (§0.11). Enforced by `测无窗口.py` |
+**wscript raises a modal dialog on error** | a launcher that fails pops a box — every minute, if it's the scheduled task | every launcher `.vbs` starts with `On Error Resume Next` after `Option Explicit` |
 **`os.kill(pid, 0)` kills processes on Windows** | it is `TerminateProcess` | use `OpenProcess` + `GetExitCodeProcess` |
 **Windows CLI limit 32767 chars** | a long charter in the prompt fails to spawn | `build_give_prompt()` budgets 30 000 and truncates the charter |
 **Timezone** | upstream logs UTC, users think Beijing | convert with `+08:00`; `dayKey`/`seen.md` use local dates |
@@ -689,6 +700,10 @@ Notes:
 - Do not widen the duty profile to "make things work".
 - Do not add a second pending follow-up question.
 - Do not let the model decide dedup or link completeness — enforce in code.
+- Do not spawn a subprocess without `creationflags=CREATE_NO_WINDOW` (§0.11). In particular do
+  not use `os.system` / `os.popen`, and do not "fix" a missing window by renaming the
+  interpreter — this venv's `pythonw.exe` is a console binary too.
+- Do not ship a launcher `.vbs` without `On Error Resume Next` / window style 0.
 - Do not commit `_dev/`, `local.json`, `duty.md`, `persona.md`, `画像*.md`, `*.vbs`, or
   session exports (`dsh-session-*.zip`).
 

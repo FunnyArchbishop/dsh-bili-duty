@@ -829,6 +829,12 @@ async def bili_crawl(keyword: str, max_videos: int = 5, comments_per_video: int 
 
 import subprocess
 
+# ⚠️⚠️ 2026-12-17 · 使用者的硬要求：**任何时候都不要弹出控制台窗口**。
+#    MCP 进程本身是被 CREATE_NO_WINDOW 起的（没有控制台），
+#    这时再裸起 ffmpeg / 转写进程，Windows 会给子进程**新开一个黑窗口**弹出来。
+#    所以这里每一处起进程都要带它；bili-profile/测无窗口.py 会静态检查这件事。
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
 
 def _extract_cover_from_video(video_path: str) -> Picture:
     """从视频第3秒截取一帧作为封面，返回 Picture 对象"""
@@ -838,6 +844,7 @@ def _extract_cover_from_video(video_path: str) -> Picture:
             ["ffmpeg", "-y", "-ss", "3", "-i", video_path,
              "-vframes", "1", "-q:v", "2", tmp_cover],
             capture_output=True, timeout=30,
+            creationflags=_NO_WINDOW,
         )
         if os.path.isfile(tmp_cover) and os.path.getsize(tmp_cover) > 0:
             return Picture.from_file(tmp_cover)
@@ -851,6 +858,7 @@ def _extract_cover_from_video(video_path: str) -> Picture:
             ["ffmpeg", "-y", "-ss", "0", "-i", video_path,
              "-vframes", "1", "-q:v", "2", tmp_cover2],
             capture_output=True, timeout=30,
+            creationflags=_NO_WINDOW,
         )
         if os.path.isfile(tmp_cover2) and os.path.getsize(tmp_cover2) > 0:
             return Picture.from_file(tmp_cover2)
@@ -2229,6 +2237,7 @@ async def _transcribe_run(bv: str) -> str:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                creationflags=_NO_WINDOW,          # 别弹黑窗口（见 _NO_WINDOW 的注释）
             )
         except Exception as e:
             return "转写启动失败：" + str(e)

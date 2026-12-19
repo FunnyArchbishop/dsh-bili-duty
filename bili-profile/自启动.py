@@ -42,6 +42,11 @@ PROFILE = REPO / "bili-profile"
 TPL = REPO / "patches" / "launcher" / "启动控制台.vbs.tpl"
 DUTY = pathlib.Path(os.environ.get("BILI_DUTY_HOME") or (pathlib.Path.home() / ".dsh" / "bili-duty"))
 PYW = DUTY / ".venv" / "Scripts" / "pythonw.exe"
+
+# ⚠️ 2026-12-17：使用者的硬要求 —— **任何时候都不要弹出控制台窗口**。
+#    这个脚本通常是在终端里跑的（子进程继承那个控制台，不会开新窗口），
+#    但它也可能被 pythonw / 计划任务调起（那时没有控制台可继承）⇒ 一律显式关窗。
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 WSCRIPT = pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wscript.exe"
 
 # 两样东西的清单。`pid_file` 是各自记自己 pid 的位置（内容都是**裸 pid 字符串**）
@@ -133,12 +138,30 @@ def item_alive(item) -> bool:
     return _pid_alive(item_pid(item))
 
 
+def _run_out(cmd):
+    """跑一条命令，返回 (退出码, 输出文本)；一律关窗。
+
+    ⚠️ schtasks / taskkill 的中文报错是**系统代码页（GBK）**，按 utf-8 解会变成
+       `����: �ܾ����ʡ�` 这种乱码 —— 所以先试 utf-8 再退 GBK。
+    """
+    r = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+
+    def dec(b: bytes) -> str:
+        for enc in ("utf-8", "gbk"):
+            try:
+                return b.decode(enc)
+            except Exception:
+                continue
+        return b.decode("utf-8", "replace")
+
+    return r.returncode, (dec(r.stdout or b"") + dec(r.stderr or b""))
+
+
 def task_exists(name: str) -> bool:
     if not name:
         return False
-    r = subprocess.run(["schtasks", "/query", "/tn", name],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return r.returncode == 0
+    rc, _ = _run_out(["schtasks", "/query", "/tn", name])
+    return rc == 0
 
 
 # ── 启动器 .vbs ───────────────────────────────────────────────────────────
@@ -154,7 +177,10 @@ def _inline_vbs(item) -> str:
         "' 由 bili-profile/自启动.py 生成，和 启动控制台.vbs 同一个路子：\n"
         "' 这个 venv 的 pythonw.exe 也是 console 子系统，直接起必带黑框 ⇒\n"
         "' 只有 wscript 的 Run(cmd, 0, False) 才真不给窗口。\n"
+        "' On Error Resume Next：wscript 出错会弹模态对话框，这里一律吞掉 ——\n"
+        "' 宁可不启动，也绝不弹窗（起没起来用 自启动.py --status 看）。\n"
         "Option Explicit\n"
+        "On Error Resume Next\n"
         "Dim sh\n"
         'Set sh = CreateObject("WScript.Shell")\n'
         f'sh.Run """" & "{PYW}" & """ """ & "{item["script"]}" & """{args}", 0, False\n'
@@ -214,18 +240,17 @@ def install() -> int:
             bad += 1
             continue
         # 先试计划任务（登录触发）；被拒就退回启动文件夹快捷方式
-        r = subprocess.run(
+        rc, out = _run_out(
             ["schtasks", "/create", "/tn", item["task"], "/tr",
-             f'wscript.exe "{item["vbs"]}"', "/sc", "ONLOGON", "/delay", "0000:30", "/f"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if r.returncode == 0 and task_exists(item["task"]):
+             f'wscript.exe "{item["vbs"]}"', "/sc", "ONLOGON", "/delay", "0000:30", "/f"])
+        if rc == 0 and task_exists(item["task"]):
             print(f"  ✓ 已建计划任务 {item['task']}（登录后延迟 30 秒）")
             if lnk_path(item).exists():          # 别两份一起起
                 lnk_path(item).unlink(missing_ok=True)
                 print("  · 已移除启动文件夹里的旧快捷方式（避免重复）")
             continue
-        detail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
-        why = detail[0][:80] if detail else f"退出码 {r.returncode}"
+        detail = [ln.strip() for ln in out.strip().splitlines() if ln.strip()]
+        why = detail[0][:80] if detail else f"退出码 {rc}"
         print(f"  ! schtasks 没成（{why}）→ 退回启动文件夹快捷方式")
         if make_shortcut(item):
             print(f"  ✓ 已放快捷方式：{lnk_path(item)}")
@@ -242,13 +267,12 @@ def uninstall() -> int:
     n = 0
     for item in ITEMS:
         if task_exists(item["task"]):
-            r = subprocess.run(["schtasks", "/delete", "/tn", item["task"], "/f"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if r.returncode == 0:
+            rc, out = _run_out(["schtasks", "/delete", "/tn", item["task"], "/f"])
+            if rc == 0:
                 print(f"  ✓ 已删计划任务 {item['task']}")
                 n += 1
             else:
-                print(f"  ✗ 删任务 {item['task']} 失败：{(r.stderr or r.stdout or '').strip()[:120]}")
+                print(f"  ✗ 删任务 {item['task']} 失败：{out.strip()[:120]}")
         if lnk_path(item).exists():
             lnk_path(item).unlink(missing_ok=True)
             print(f"  ✓ 已删快捷方式 {item['lnk']}")
@@ -270,7 +294,7 @@ def start() -> int:
         if not ensure_vbs(item):
             continue
         subprocess.Popen([str(WSCRIPT), str(item["vbs"])],
-                         creationflags=0x00000008)     # DETACHED_PROCESS
+                         creationflags=0x00000008 | CREATE_NO_WINDOW)   # DETACHED | 别弹窗
         print(f"  ✓ 已拉起 {item['key']}（{item['vbs'].name}）")
     import time as _t
     _t.sleep(5)
@@ -288,7 +312,8 @@ def stop() -> int:
         print("  守护进程本来就没在跑")
         return 0
     subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+                   capture_output=True, text=True, encoding="utf-8", errors="replace",
+                   creationflags=CREATE_NO_WINDOW)
     import time as _t
     _t.sleep(1)
     print(f"  {'✓ 已停 pid ' + str(pid) if not _pid_alive(pid) else '✗ 没停掉（手动 taskkill）'}")

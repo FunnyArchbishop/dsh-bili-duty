@@ -119,7 +119,36 @@
          _ledger_append(text, bvid, result.get("rpid") if isinstance(result, dict) else None)
          if isinstance(result, dict):
              for key in ("rpid", "rpid_str", "root", "parent"):
-@@ -1149,6 +1195,620 @@
+@@ -783,6 +829,12 @@
+ 
+ import subprocess
+ 
++# ⚠️⚠️ 2026-12-17 · 使用者的硬要求：**任何时候都不要弹出控制台窗口**。
++#    MCP 进程本身是被 CREATE_NO_WINDOW 起的（没有控制台），
++#    这时再裸起 ffmpeg / 转写进程，Windows 会给子进程**新开一个黑窗口**弹出来。
++#    所以这里每一处起进程都要带它；bili-profile/测无窗口.py 会静态检查这件事。
++_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
++
+ 
+ def _extract_cover_from_video(video_path: str) -> Picture:
+     """从视频第3秒截取一帧作为封面，返回 Picture 对象"""
+@@ -792,6 +844,7 @@
+             ["ffmpeg", "-y", "-ss", "3", "-i", video_path,
+              "-vframes", "1", "-q:v", "2", tmp_cover],
+             capture_output=True, timeout=30,
++            creationflags=_NO_WINDOW,
+         )
+         if os.path.isfile(tmp_cover) and os.path.getsize(tmp_cover) > 0:
+             return Picture.from_file(tmp_cover)
+@@ -805,6 +858,7 @@
+             ["ffmpeg", "-y", "-ss", "0", "-i", video_path,
+              "-vframes", "1", "-q:v", "2", tmp_cover2],
+             capture_output=True, timeout=30,
++            creationflags=_NO_WINDOW,
+         )
+         if os.path.isfile(tmp_cover2) and os.path.getsize(tmp_cover2) > 0:
+             return Picture.from_file(tmp_cover2)
+@@ -1149,6 +1203,620 @@
      }, ensure_ascii=False)
  
  
@@ -740,7 +769,7 @@
  # ========== Tool 21: 发私信 ==========
  
  @tool()
-@@ -1170,10 +1830,91 @@
+@@ -1170,10 +1838,91 @@
      if not text or not text.strip():
          return json.dumps({"success": False, "error": "text 不能为空"}, ensure_ascii=False)
  
@@ -833,7 +862,7 @@
              msg_type=session.EventType.TEXT,
              content=text.strip(),
          )
-@@ -1196,6 +1937,7 @@
+@@ -1196,6 +1945,7 @@
                  "error": "接口回了成功，但**没有投递回执（msg_key）** ⇒ 可能没真正送到（常见于：对方不接受陌生人私信 / 被风控）",
                  "data": data,
              }, ensure_ascii=False)
@@ -841,7 +870,15 @@
          return json.dumps({
              "success": True,
              "message": f"私信已投递（回执 {str(msg_key)[:12]}…）",
-@@ -1677,6 +2419,8 @@
+@@ -1487,6 +2237,7 @@
+                 stdout=asyncio.subprocess.PIPE,
+                 stderr=asyncio.subprocess.PIPE,
+                 env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
++                creationflags=_NO_WINDOW,          # 别弹黑窗口（见 _NO_WINDOW 的注释）
+             )
+         except Exception as e:
+             return "转写启动失败：" + str(e)
+@@ -1677,6 +2428,8 @@
          封面图 + 一句说明（标题、时长、图多大）。
          图能不能真被看见取决于当前模型是否支持图片输入；不支持时会被降级成文字。
      """
@@ -850,7 +887,7 @@
      import aiohttp
  
      cred = load_credential()          # 封面是公开的，没登录也取得到
-@@ -1827,6 +2571,8 @@
+@@ -1827,6 +2580,8 @@
          失败会写进 failed。**多P 视频的故事板通常只覆盖第 1P**，返回里会用
          covered_sec / pages 标明实际覆盖范围。图能否被看见取决于模型是否支持图片输入。
      """

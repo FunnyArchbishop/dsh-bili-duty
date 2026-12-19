@@ -12,6 +12,11 @@
 '       再把桌面快捷方式指到  wscript.exe "<这个 vbs>"。
 ' ---------------------------------------------------------------------------
 Option Explicit
+' ⚠️ 2026-12-17 · 使用者的硬要求：「任何时候都不要弹出控制台窗口」。
+'    wscript 遇到运行时错误会**弹一个模态对话框**（计划任务若每分钟跑一次，就会每分钟弹一次）。
+'    这里统一吞掉错误：宁可不启动，也绝不弹窗。起没起来用
+'    `python bili-profile/自启动.py --status` 看。
+On Error Resume Next
 Dim sh
 Set sh = CreateObject("WScript.Shell")
 sh.Run """" & "@PYTHONW@" & """ """ & "@SCRIPT@" & """", 0, False
